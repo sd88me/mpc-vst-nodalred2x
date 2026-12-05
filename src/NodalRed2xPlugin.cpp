@@ -28,10 +28,15 @@
 // still read (effSetChunk is wrapped below). The last state given is kept and returned from a save until the engine is ready.
 
 #include "mpc_plugin.h"
+#include "pad_favourites.h"
+#include "MpcBounce.h"
+#include "dsp/nodalred2x_audio.h"
+#ifdef NR2X_HOST_TRACE
+#include "HostTrace.h"
+#endif
 
 extern "C" {
 #include "engine.h"
-extern "C" void nodalred2x_render_float(void* inst, float* out, int frames);   // src/dsp/nodalred2x_engine.cpp: the ring as float stereo
 }
 #include "params_gen.h"
 
@@ -57,7 +62,7 @@ extern "C" void nodalred2x_render_float(void* inst, float* out, int frames);   /
 #endif
 #define NR2X_FOURCC(...) MPC_FOURCC(__VA_ARGS__)   // expands NR2X_UID before MPC_FOURCC counts its arguments
 #ifndef NR2X_VERSION
-#define NR2X_VERSION 200
+#define NR2X_VERSION 300
 #endif
 
 namespace {
@@ -147,6 +152,10 @@ public:
     {
         quit_.store(true);
         if (worker_.joinable()) worker_.join();
+#ifdef NR2X_HOST_TRACE
+        trace_.stop();
+        trace_.drain();
+#endif
         if (inst_) eng_->destroy(inst_);
         delete[] held_;
         delete[] release_;
@@ -158,8 +167,7 @@ public:
     void prepare(double sampleRate, int) override
     {
         step_ = sampleRate > 1000 ? (double)kEngineRate / sampleRate : 1.0;
-        frac_ = 0;
-        have_ = 0;
+        resetResampler();
     }
 
     void reset() override
@@ -171,7 +179,36 @@ public:
     // ---- audio ----------------------------------------------------------------------------------------------------------------
     void process(mpc::ProcessContext& ctx) override
     {
-        if (!inst_) return;
+        if (!inst_ || ctx.numFrames <= 0) return;
+        const auto level = host_ ? host_(effect_, audioMasterGetCurrentProcessLevel, 0, 0, nullptr, 0.f) : 0;
+#ifdef NR2X_HOST_TRACE
+        const auto start = HostTrace::now();
+        const auto before = nodalred2x_underruns(inst_);
+#endif
+        if (bounce_.synchronize()) {
+            clearBounce_ = true;
+#ifdef NR2X_HOST_TRACE
+            trace_.stop();
+#endif
+        }
+        if (clearBounce_ && endBounce(false)) clearBounce_ = false;
+        const bool observing = level == 0 && bounce_.observing();
+        const bool offline = level == 4 || (observing &&
+            bounce_.accelerated(bounceTime(), static_cast<int64_t>(1e9 * ctx.numFrames * step_ / kEngineRate)));
+        if (!clearBounce_ && offline) processBounce(ctx);
+        else if (!clearBounce_ && endBounce(false)) processLive(ctx);
+        else {
+            std::fill_n(ctx.outputs[0], ctx.numFrames, 0.0f);
+            if (ctx.numOutputs > 1 && ctx.outputs[1]) std::fill_n(ctx.outputs[1], ctx.numFrames, 0.0f);
+        }
+#ifdef NR2X_HOST_TRACE
+        trace_.callback(start, level, ctx.numFrames, ctx.sampleRate, ctx.transport.playing,
+            ctx.transport.ppqPos, ctx.transport.samplePos, before, nodalred2x_underruns(inst_), offline);
+#endif
+    }
+
+    void processLive(mpc::ProcessContext& ctx)
+    {
         {   // ppq < 0 tells the engine the host gave no position (the 1.x wrapper's HAS_SONG_POS call)
             const mpc::Transport& t = ctx.transport;
             const bool ok = t.ppqValid && t.tempoValid && t.bpm > 0;
@@ -185,7 +222,8 @@ public:
             while (mi < ctx.numMidiEvents && ctx.midi[mi].sampleOffset <= frame)
             {
                 const mpc::MidiEvent& e = ctx.midi[mi++];
-                eng_->midi(inst_, e.data, e.size);
+                const auto pad = padFavourites_.midi(e.data, e.size, !ctx.transport.playing && !loading_.load());
+                if (pad == PadFavourites::MidiResult::Pass) eng_->midi(inst_, e.data, e.size);
             }
             int end = ctx.numFrames;
             if (mi < ctx.numMidiEvents) end = std::min(std::max(ctx.midi[mi].sampleOffset, frame + 1), ctx.numFrames);
@@ -203,6 +241,12 @@ public:
     {
         if (index < 0 || index >= kNumParams || !inst_) return;
         if (t_pushing == index) return;          // the host echoing what the worker just told it
+        if (index == kPadFavBank)
+        {
+            if (!loading_.load() && std::isfinite(plain))
+                padFavourites_.setBank(static_cast<int>(std::lround(std::clamp(plain, 0.0f, 4.0f))));
+            return;
+        }
         const PSpec& s = g_pspecs[index];
         if (s.flags & (kUi | kReserved)) return;
         if (index == kFavSave || (s.flags & kLocal)) { if (!loading_.load()) localChanged(index, plain); return; }
@@ -272,7 +316,13 @@ public:
 
     bool formatValue(int index, float plain, std::string& out) override
     {
-        (void)plain;
+        if (index == kPadFavBank)
+        {
+            static const char* const banks[] = {"Off", "1-16", "17-32", "33-48", "49-64"};
+            const float value = std::isfinite(plain) ? std::clamp(plain, 0.0f, 4.0f) : 0.0f;
+            out = banks[static_cast<int>(std::lround(value))];
+            return true;
+        }
         if (index < 0 || index >= kNumParams) return false;
         const PSpec& s = g_pspecs[index];
         char buf[128];
@@ -292,6 +342,9 @@ public:
     void loadExtraState(const uint8_t* data, size_t size) override
     {
         if (!data || !size) return;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);   // the host re-picks the saved program after a project load: the project's sound wins
         kbOpen_.store(false);
         kbDirty_.store(true);                     // a project saved with the keyboard open restored kb_open = 1: push it closed
@@ -304,6 +357,9 @@ public:
         if (!data || !size) return false;
         const std::string s(data, strnlen(data, size));
         if (!isState(s)) return false;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);
         kbOpen_.store(false);
         kbDirty_.store(true);
@@ -313,14 +369,86 @@ public:
 
     std::atomic<bool> loading_{false};   // set around an MPC chunk load (wrapped effSetChunk)
     void requestResync() { resync_.store(true); }
+    void hostLifecycle(VstInt32 opcode, VstIntPtr value)
+    {
+        if (opcode == effStopProcess || (opcode == effMainsChanged && !value)) {
+            bounce_.stop();
+            if (inst_) nodalred2x_end_bounce(inst_, true);
+        } else if (opcode == effStartProcess) {
+            bounce_.start();
+        } else if (opcode == effSetBlockSize && value > 0) {
+            bounce_.resize();
+        }
+#ifdef NR2X_HOST_TRACE
+        switch (opcode) {
+            case effStartProcess: trace_.lifecycle("start", value); break;
+            case effStopProcess: trace_.lifecycle("stop", value); break;
+            case effMainsChanged: trace_.lifecycle("mains", value); break;
+            case effSetBlockSize: trace_.lifecycle("block-size", value); break;
+        }
+#endif
+    }
 
 private:
+    int64_t bounceTime() const
+    {
+#ifdef NR2X_TEST
+        if (testBounceTime_ >= 0) return testBounceTime_;
+#endif
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void resetResampler() { frac_ = 0; have_ = srcPos_ = srcLen_ = 0; }
+
+    bool endBounce(bool refillLive)
+    {
+        if (!offline_) return true;
+        if (!nodalred2x_end_bounce(inst_, refillLive)) return false;
+        offline_ = bounceReady_ = false;
+        resetResampler();
+        return true;
+    }
+
+    void processBounce(mpc::ProcessContext& ctx)
+    {
+        if (!offline_) {
+            offline_ = true;
+            resetResampler();
+            bounceReady_ = nodalred2x_begin_bounce(inst_);
+        }
+        if (bounceReady_) {
+            const auto& t = ctx.transport;
+            const bool valid = t.ppqValid && t.tempoValid && t.bpm > 0;
+            const double offset = frac_ - (srcLen_ - srcPos_) - have_;
+            nodalred2x_bounce_transport(inst_, offset, valid ? t.ppqPos : -1.0, valid ? t.bpm : 0.0, t.playing);
+            for (int i = 0; i < ctx.numMidiEvents; ++i) {
+                const auto& event = ctx.midi[i];
+                nodalred2x_bounce_midi(inst_, event.data, event.size, event.sampleOffset * step_);
+            }
+        }
+        float* L = ctx.outputs[0];
+        float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
+        for (int frame = 0; frame < ctx.numFrames;) {
+            const int count = std::min(ctx.numFrames - frame, kChunk);
+            renderOut(L + frame, R ? R + frame : nullptr, count);
+            frame += count;
+        }
+    }
+
+    void readAudio(int frames)
+    {
+        if (!offline_) nodalred2x_render_float(inst_, pcm_, frames);
+        else if (bounceReady_) bounceReady_ = nodalred2x_render_bounce(inst_, pcm_, frames);
+        else std::fill_n(pcm_, frames * 2, 0.0f);
+    }
+
     // 44.1 kHz engine -> host rate. At 44.1 kHz the engine renders straight into the output.
     void renderOut(float* L, float* R, int n)
     {
         if (std::fabs(step_ - 1.0) < 1e-9)
         {
-            nodalred2x_render_float(inst_, pcm_, n);
+            readAudio(n);
             for (int i = 0; i < n; ++i)
             {
                 L[i] = pcm_[2 * i];
@@ -333,7 +461,7 @@ private:
             while (have_ < 2 || frac_ >= 1.0)   // keep two source frames: [0] at frac_ = 0, [1] at 1
             {
                 if (have_ >= 2) { src_[0] = src_[2]; src_[1] = src_[3]; --have_; frac_ -= 1.0; }
-                if (srcPos_ >= srcLen_) { nodalred2x_render_float(inst_, pcm_, kChunk); srcPos_ = 0; srcLen_ = kChunk; }
+                if (srcPos_ >= srcLen_) { readAudio(kChunk); srcPos_ = 0; srcLen_ = kChunk; }
                 src_[have_ * 2] = pcm_[srcPos_ * 2];
                 src_[have_ * 2 + 1] = pcm_[srcPos_ * 2 + 1];
                 ++srcPos_;
@@ -417,19 +545,15 @@ private:
     {
         char buf[64], key[24];
         bool changed = false;
-        const int n = engineGet("fav_count", buf, sizeof buf) ? std::atoi(buf) : 0;
+        const long generation = engineGet("fav_gen", buf, sizeof buf) ? std::strtol(buf, nullptr, 10) : 0;
         for (int i = 0; i < kFavSlots; ++i)
         {
-            std::string nm = "--";
-            if (i < n)
-            {
-                std::snprintf(key, sizeof key, "fav_name:%d", i);
-                if (engineGet(key, buf, sizeof buf) && buf[0]) nm = buf;
-            }
+            std::snprintf(key, sizeof key, "fav_name:%d", i);
+            const std::string nm = engineGet(key, buf, sizeof buf) && buf[0] ? buf : "--";
             const std::string full = std::to_string(i + 1) + " " + nm;
             if (programs_[(size_t)i].name != full) { programs_[(size_t)i].name = full; changed = true; }
         }
-        favCount_ = n;
+        favGen_ = generation;
         return changed;
     }
 
@@ -448,6 +572,9 @@ private:
         while (!quit_.load())
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#ifdef NR2X_HOST_TRACE
+            trace_.drain();
+#endif
             tickOnce(false);
         }
     }
@@ -456,6 +583,16 @@ private:
     void tickOnce(bool force)
     {
         if (!inst_) return;
+        if (padFavourites_.pending())
+        {
+            std::lock_guard<std::mutex> padLock(padRecallMu_);
+            if (const int slot = padFavourites_.take(); slot >= 0 && !loading_.load() && engineReady())
+            {
+                char value[8];
+                std::snprintf(value, sizeof value, "%d", slot);
+                engineSet("pad_favourite", value);
+            }
+        }
         const long long now = nowMs();
         ++tick_;
         const long long p0 = pend0At_.load();
@@ -492,8 +629,8 @@ private:
         }
         {
             char b[16];
-            const int n = engineGet("fav_count", b, sizeof b) ? std::atoi(b) : 0;
-            if (n != favCount_ && nameFavs()) wantDisplay_ = true;   // new names in the PRESET menu
+            const long generation = engineGet("fav_gen", b, sizeof b) ? std::strtol(b, nullptr, 10) : 0;
+            if (generation != favGen_ && nameFavs()) wantDisplay_ = true;   // new names in the PRESET menu
         }
         if (kbDirty_.exchange(false))   // the keyboard opened or closed, or the typed name changed
         {
@@ -655,6 +792,7 @@ private:
 
 public:
 #ifdef NR2X_TEST
+    void dbgBounceTime(int64_t time) { testBounceTime_ = time; }
     void dbgTick() { tickOnce(true); }
     bool dbgReady() { return engineReady(); }
     std::string dbgEngine(const char* key)
@@ -684,14 +822,24 @@ private:
     std::mutex stateMu_;
     std::string pendingState_;                 // a project's state given before the engine booted
     std::atomic<long long> ignoreProgUntil_{0};
+    PadFavourites padFavourites_;
+#ifdef NR2X_HOST_TRACE
+    HostTrace trace_;
+#endif
+    std::mutex padRecallMu_; // Serialize pad recall with project restoration.
     int lastProgram_ = 0;   // worker thread
-    int favCount_ = -1;     // worker thread (and the constructor): the engine's favourite count the program names were made from
+    long favGen_ = -1;     // worker thread (and the constructor): the revision used to name the programs
     std::mutex kbMu_;
     std::string kbName_;                       // the name being typed on the keyboard
     bool kbShift_ = false;
     std::atomic<bool> kbOpen_{false}, kbDirty_{false};
     std::vector<long long> lastFire_ = std::vector<long long>((size_t)kNumParams, 0);
     // audio thread: resampler
+    MpcBounce bounce_;
+    bool offline_ = false, bounceReady_ = false, clearBounce_ = false;
+#ifdef NR2X_TEST
+    int64_t testBounceTime_ = -1;
+#endif
     double step_ = 1.0, frac_ = 0;
     int have_ = 0, srcPos_ = 0, srcLen_ = 0;
     float src_[4] = {0, 0, 0, 0};
@@ -710,6 +858,7 @@ VstIntPtr (*g_origDispatcher)(AEffect*, VstInt32, VstInt32, VstIntPtr, void*, fl
 
 VstIntPtr nrDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
 {
+    if (e->object) static_cast<NodalRed2xPlugin*>(e->object)->hostLifecycle(opcode, value);
     if (opcode == effSetChunk && e->object && ptr && value > 0)
     {
         NodalRed2xPlugin* p = static_cast<NodalRed2xPlugin*>(e->object);
@@ -728,6 +877,7 @@ VstIntPtr nrDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr va
 } // namespace
 
 #ifdef NR2X_TEST   // offline test hooks (tests/host_test.cpp); absent from the release build
+extern "C" MPC_EXPORT void nodalred2x_dbg_bounce_time(AEffect* e, int64_t time) { static_cast<NodalRed2xPlugin*>(e->object)->dbgBounceTime(time); }
 extern "C" MPC_EXPORT void nodalred2x_dbg_tick(AEffect* e) { static_cast<NodalRed2xPlugin*>(e->object)->dbgTick(); }
 extern "C" MPC_EXPORT int nodalred2x_dbg_ready(AEffect* e) { return static_cast<NodalRed2xPlugin*>(e->object)->dbgReady() ? 1 : 0; }
 extern "C" MPC_EXPORT int nodalred2x_dbg_engine(AEffect* e, const char* key, char* out, int n)

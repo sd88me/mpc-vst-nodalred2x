@@ -5,5 +5,12 @@
     "firmware": "MPC OS 3.10.1",
     "date": "2026-11-16",
     "note": "Tested as the beta build (NodalRed2x 2 Beta, own uid) from VST2 Plugins: loads, plays, every page, the cycle keys, knobs; no dropouts idle or while editing. Not tried on the device: a 0.1.0 project (tested offline with a real 0.1.0 chunk), save/reload, the install.sh upgrade, a heavy chord."
+  },
+  {
+    "version": "0.3.0",
+    "device": "MPC One Gen 2",
+    "firmware": "MPC OS 3.10.1.12",
+    "date": "2026-12-05",
+    "note": "0.3.0 candidates tested on MPC One Gen 2. ARM64 module SHA-256 9de9fcebba736f33ac022ed2b239433fababb47bfc9efbb50e12148ccf264137 covered project reopen, Cutoff automation, a physical Q-Link, Pad Favourites, and nested banks. Release module c1183a55f791f4e984ce9d3b35e8a82cc84c858b0594f7c250b0d43ed99c5826 passed the two-instance Arranger bounce and isolated clip playback after reopening. See docs/tests/README.md for the per-build reports."
   }
 ]

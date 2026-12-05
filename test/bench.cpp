@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdint>
 #include <dirent.h>
 #include <thread>
 #include <cstring>
@@ -26,6 +27,10 @@ static void thread_report(double secs) {      // CPU% per thread name over the r
 static int g_ch = 0x90;
 static int b_ch(){return g_ch;}
 int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <rom.bin> [seconds] [DSP clock percent]\n", argv[0]);
+        return 2;
+    }
     std::ifstream f(argv[1], std::ios::binary);
     std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), {});
     double secs = argc > 2 ? atof(argv[2]) : 10;
@@ -33,6 +38,7 @@ int main(int argc, char **argv) {
     auto t0 = std::chrono::steady_clock::now();
     n2x::Device dev(p);
     printf("valid=%d boot %.2fs sr=%.0f out=%u\n", dev.isValid(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), dev.getSamplerate(), dev.getChannelCountOut());
+    if (!dev.isValid()) return 1;
     if (argc > 3) printf("clock %d%% ok=%d hz=%llu\n", atoi(argv[3]), dev.setDspClockPercent(atoi(argv[3])), (unsigned long long)dev.getDspClockHz());
     synthLib::Plugin plugin(&dev, [](synthLib::Device *d) { return d; });
     plugin.setHostSamplerate(48000, 0); plugin.setBlockSize(64);
@@ -50,7 +56,18 @@ int main(int argc, char **argv) {
     for (long b = 0; b < blocks; b++) {
         plugin.process(in, out, 64, 120.0f, 0.0f, false, false);
         (void)mo;
-        for (int i = 0; i < 64; i++) for (size_t k = 0; k < 2; k++) { if (b > blocks / 2) { sq += out[k][i] * out[k][i]; sn++; } int v = (int)(out[k][i] * 32767); h = (h ^ (unsigned)v) * 1099511628211ull; }
+        for (int i = 0; i < 64; i++) {
+            for (size_t k = 0; k < 2; k++) {
+                if (b > blocks / 2) {
+                    sq += out[k][i] * out[k][i];
+                    sn++;
+                }
+                uint32_t bits;
+                static_assert(sizeof(bits) == sizeof(float));
+                std::memcpy(&bits, &out[k][i], sizeof(bits));
+                h = (h ^ bits) * 1099511628211ull;
+            }
+        }
         for (int i = 0; i < 64; i++) for (size_t k = 0; k < 4; k++) pk[k] = std::max(pk[k], (double)std::abs(out[k][i]));
         if (b % 1500 == 1499) { printf("t=%.1f pk %.3f %.3f %.3f %.3f\n", b*64/48000.0, pk[0], pk[1], pk[2], pk[3]); pk[0]=pk[1]=pk[2]=pk[3]=0; }
         if (getenv("PACED")) std::this_thread::sleep_until(t1 + std::chrono::microseconds((long)((b + 1) * 64 * 1e6 / 48000)));
@@ -59,4 +76,5 @@ int main(int argc, char **argv) {
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
     if (getenv("PACED")) thread_report(dt);
     printf("rendered %.1fs in %.2fs = %.2f of realtime, rms2 %.4f\n", secs, dt, dt / secs, sqrt(sq / (sn ? sn : 1)));
+    printf("stereo float checksum %016llx, frames %ld\n", h, blocks * 64);
 }

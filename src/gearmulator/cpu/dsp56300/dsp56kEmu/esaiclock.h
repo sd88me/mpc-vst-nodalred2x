@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <vector>
 
 #include "types.h"
@@ -68,6 +69,18 @@ namespace dsp56k
 
 		TWord getRemainingInstructionsForFrameSync() const;
 
+		// the instructions until the next slot, none if the flag the DSP spins on already has the value it waits for
+		template<bool ExpectedResult> TWord getRemainingInstructionsUntil(const bool _flag) const
+		{
+			return _flag == ExpectedResult ? 0 : getRemainingInstructionsForFrameSync();
+		}
+
+		// Called on the DSP thread once per slot of the serial clock, after every transmitter and receiver has been
+		// served. For a board that derives a signal from the serial clock, a sample clock that is a fixed number of
+		// slots long for example, and needs it on the exact slot
+		using TickCallback = std::function<void()>;
+		void setTickCallback(TickCallback _callback) { m_tickCallback = std::move(_callback); }
+
 	protected:
 		auto getDspInstructionCounter() const { return *m_dspInstructionCounter; }
 		auto getLastClock() const { return m_lastClock; }
@@ -75,6 +88,7 @@ namespace dsp56k
 		const auto& getPeripherals() const { return m_periph; }
 
 	private:
+		uint32_t instructionsForCycles(uint32_t _cycles) noexcept;
 		void setClockSource(const DSP* _dsp, ClockSource _clockSource);
 
 		void updateCyclesPerSample();
@@ -84,6 +98,13 @@ namespace dsp56k
 		uint32_t m_cyclesPerSample = 2133;				// estimated cycles per sample before calculated
 
 		ClockSource m_clockSource = ClockSource::Instructions;
+
+		// measured instructions per cycle, to convert a cycle delay into the instruction count the DSP paces by
+		static constexpr uint32_t g_ratioShift = 16;			// fixed point fraction of the reciprocal
+		static constexpr uint32_t g_ratioWindow = 16;			// instructions to measure over before it is updated
+		uint64_t m_ratioInstructions = 0;
+		uint64_t m_ratioCycles = 0;
+		uint32_t m_instructionsPerCycle = (1u << g_ratioShift) / 2;
 
 		IPeripherals& m_periph;
 
@@ -108,24 +129,24 @@ namespace dsp56k
 
 			Clock tx;
 			Clock rx;
+
+			uint64_t requestTime = 0;					// while a request of it is pending: when the slot that raised it came
 		};
 
 		std::vector<EsaiEntry> m_esais;
+
+		TickCallback m_tickCallback;
 	};
 
 	class EsaiClock : public EsxiClock
 	{
 	public:
 		EsaiClock(Peripherals56362& _peripherals);
-		template<bool ExpectedResult> TWord getRemainingInstructionsForTransmitFrameSync() const;
-		template<bool ExpectedResult> TWord getRemainingInstructionsForReceiveFrameSync() const;
 	};
 
 	class EssiClock : public EsxiClock
 	{
 	public:
 		EssiClock(Peripherals56303& _peripherals);
-		template<bool ExpectedResult> TWord getRemainingInstructionsForTransmitFrameSync(uint32_t _esaiIndex) const;
-		template<bool ExpectedResult> TWord getRemainingInstructionsForReceiveFrameSync(uint32_t _esaiIndex) const;
 	};
 }

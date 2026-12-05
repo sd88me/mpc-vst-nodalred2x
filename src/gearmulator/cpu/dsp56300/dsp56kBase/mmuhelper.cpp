@@ -10,6 +10,7 @@
 #	define WIN32_LEAN_AND_MEAN
 #	include <Windows.h>
 #else
+#	include <atomic>
 #	include <fcntl.h>
 #	include <unistd.h>
 #	include <sys/mman.h>
@@ -26,6 +27,7 @@ namespace dsp56k
 
 	void MmuHelper::releaseAll()
 	{
+#ifdef _WIN32
 		// Unmap all mapped regions first, restoring individual placeholders
 		while (!m_mappedRegions.empty())
 		{
@@ -33,7 +35,6 @@ namespace dsp56k
 			unmapRegion(addr);
 		}
 
-#ifdef _WIN32
 		// After unmapping, each block is an independent placeholder created
 		// by unmapRegion's VirtualAlloc2 call. VirtualFree(base, 0, MEM_RELEASE)
 		// would only free the first one, leaking blocks 1..N. Coalesce them
@@ -41,6 +42,8 @@ namespace dsp56k
 		// released at once.
 		if (m_usePlaceholders && m_basePtr && m_basePtrSize)
 			VirtualFree(m_basePtr, m_basePtrSize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+#else
+		m_mappedRegions.clear();
 #endif
 
 		freeAddressRange();
@@ -148,7 +151,7 @@ namespace dsp56k
 		m_hBackingStore = InvalidHandle;
 	}
 
-	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr)
+	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr, bool)
 	{
 		if (m_usePlaceholders)
 		{
@@ -207,7 +210,7 @@ namespace dsp56k
 
 	uint8_t* MmuHelper::reserveAddressRange(const size_t _byteSize)
 	{
-		auto* ptr = mmap(nullptr, _byteSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, InvalidHandle, 0);
+		auto* ptr = mmap(nullptr, _byteSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, InvalidHandle, 0);
 		if (ptr == MAP_FAILED)
 		{
 			LOG("MmuHelper: mmap failed to reserve address range");
@@ -222,19 +225,23 @@ namespace dsp56k
 	{
 		if (m_basePtr == nullptr)
 			return;
-		// On Linux, the base allocation is replaced by individual mappings.
-		// We do not munmap the whole block as it was already overwritten by
-		// the individual mapRegion calls. Just clear the pointer.
+		// The range includes mapped views and placeholders left by partial setup.
+		if (munmap(m_basePtr, m_basePtrSize))
+			LOG("MmuHelper: Failed to release address range, err " << errno);
 		m_basePtr = nullptr;
 		m_basePtrSize = 0;
 	}
 
 	bool MmuHelper::createBackingStore(const size_t _byteSize)
 	{
-		static uint32_t g_uid = 0;
+		static std::atomic<uint32_t> g_uid{0};
 
+		// The name is system-wide: 'this' separates instances within a process, the pid separates processes
+		// that have an instance at the same address (always the case without ASLR, i.e. under a debugger).
+		// Hex and a short prefix: macOS limits the name to 31 characters (PSHMNAMLEN), longer ones fail with ENAMETOOLONG
 		std::stringstream name;
-		name << "dsp56300_" << reinterpret_cast<uint64_t>(this) << '_' << g_uid++;
+		name << "dsp_" << std::hex << getpid() << '_' << reinterpret_cast<uintptr_t>(this)
+			<< '_' << g_uid.fetch_add(1, std::memory_order_relaxed);
 		const std::string na(name.str());
 
 		int fd = shm_open(na.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -247,6 +254,8 @@ namespace dsp56k
 		if (ftruncate(fd, static_cast<off_t>(_byteSize)))
 		{
 			LOG("MmuHelper: Failed to ftruncate to size of " << _byteSize);
+			close(fd);
+			return false;
 		}
 
 		m_hBackingStore = fd;
@@ -262,13 +271,22 @@ namespace dsp56k
 		m_hBackingStore = InvalidHandle;
 	}
 
-	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr)
+	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr, const bool _lockPages)
 	{
-		errno = 0;
-		auto* p = mmap(_targetAddr, _byteSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, m_hBackingStore, static_cast<off_t>(_backingByteOffset));
+		constexpr int readWrite = PROT_READ | PROT_WRITE;
+		auto* p = mmap(_targetAddr, _byteSize, _lockPages ? readWrite : PROT_NONE,
+			MAP_SHARED | MAP_FIXED, m_hBackingStore, static_cast<off_t>(_backingByteOffset));
 		if (p == _targetAddr)
 		{
-			mlock(p, _byteSize);
+			if (_lockPages)
+				mlock(p, _byteSize);
+			// A host using MCL_FUTURE can lock new views. Unlock scratch
+			// aliases before enabling access so untouched pages stay cold.
+			else if (munlock(p, _byteSize) || mprotect(p, _byteSize, readWrite))
+			{
+				LOG("MmuHelper: Failed to enable demand-paged view, err " << errno);
+				return nullptr;
+			}
 			m_mappedRegions.insert(std::make_pair(p, _byteSize));
 			return p;
 		}
@@ -285,12 +303,16 @@ namespace dsp56k
 			LOG("MmuHelper: Failed to unmap memory, pointer not found");
 			return false;
 		}
-		munlock(_addr, it->second);
-		const auto res = munmap(_addr, it->second) == 0;
-		m_mappedRegions.erase(it);
+		// Replace the view with a reservation so a concurrent JIT mapping cannot take the address.
+		const auto res = mmap(_addr, it->second, PROT_NONE,
+			MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, InvalidHandle, 0) == _addr;
 		if (!res)
-			LOG("MmuHelper: Failed to unmap memory, err " << errno);
-		return res;
+		{
+			LOG("MmuHelper: Failed to restore reservation, err " << errno);
+			return false;
+		}
+		m_mappedRegions.erase(it);
+		return true;
 	}
 
 #endif

@@ -9,8 +9,8 @@ pop-ups; ui_open stays 0). Two-way switches are black buttons with an LED. The b
 wheel and Q-Links (an invisible value field over each).
     python3 tools/make_tui.py              # -> skins/   (build-sdk.sh copies it to Plugin Skins/)
     python3 tools/make_tui.py --preview    # also docs/skin-preview/<tab>.png, composed offline (Titillium at the MPC's text scale)"""
-import json, os, re, shutil, sys
-from PIL import Image, ImageDraw
+import argparse, json, os, re, shutil, sys
+from PIL import Image, ImageChops, ImageDraw
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import n2x_art as A
@@ -26,7 +26,8 @@ TUI_PX = 0.62                                        # a Label draws its text at
 GESTURE = "Instant"
 KNOB = 84
 BIG = 104
-KNOB_SIZES = (KNOB, BIG)
+DEFAULT_KNOB_ART = "101"
+KNOB_ART = ("101", "33", "rotating")
 CLEAR = "clear.png"
 MAX_CHARS = int(re.search(r"kFavNameMax = (\d+)", open(os.path.join(ROOT, "src", "params_gen.h")).read()).group(1))
 
@@ -110,6 +111,12 @@ def label(b, key, h=22, colour=None, just="horizontallyCentred verticallyCentred
     return entry("label", "Label", {"version": 1, "textStyle": text_style(h, colour, just, style), "type": "Value", "handleName": "Data"}, b, P(key))
 
 
+def picture(name, rect, image="", colour="0"):
+    x0, y0, x1, y1 = rect
+    return entry(name, "Image", {"version": 2, "imageType": "Regular", "colour": colour, "image": image},
+                 "%d %d %d %d" % (x0, y0, x1 - x0, y1 - y0))
+
+
 def focus_style():
     return {"version": 1, "backgroundColour": "00000000", "outlineColour": hexcol(A.FRAME), "backgroundInset": 4.0, "outlineThickness": 2.0}
 
@@ -118,21 +125,31 @@ FIELDS = set()                                         # (w, h) of every display
 FIELD_KEY = {"bank_name": "bank_index", "preset_name": "preset"}
 
 
-def definitions():
-    def knob_def(strip, size=KNOB, frames=101):
+def definitions(keyboard_widgets, knob_sizes, knob_art):
+    def knob_def(size):
+        name = kname(size)
+        if knob_art == "rotating":
+            data = {"version": 4, "knobType": "RotatingImage", "foregroundImage": name + "_pointer.png",
+                    "backgroundImage": name + "_body.png", "imageScale": 1.0}
+        else:
+            data = {"version": 3, "knobType": "FilmStrip", "filmStrip": name + ".png",
+                    "numFrames": int(knob_art), "invert": False}
+        data.update(dragOrientation="Vertical", handleName="Data")
         return component([
             entry("focus", "Focus", focus_style(), "-6 -6 %d %d" % (size + 12, size + 12), visible="WhenFocussed"),
-            entry("knob", "Knob", {"version": 3, "knobType": "FilmStrip", "filmStrip": strip, "numFrames": frames, "invert": False,
-                                   "dragOrientation": "Vertical", "handleName": "Data"}, "0 0 %d %d" % (size, size)),
+            entry("knob", "Knob", data, "0 0 %d %d" % (size, size)),
         ], actions=[act("Mouse Down", "Q-Link"), act("Double Click", "Show Overlay", "knob overlay"), act("Enter Pressed", "Show Overlay", "knob overlay")])
     overlay = component([entry("overlay", "KnobOverlay", Obj(
         ("version", 2), ("version", 1),
         ("actions", [{"version": 1, "onAction": "Focus Lost", "handler": "Focus Lost", "handleName": "Focus Lost", "additionalData": ""}]),
         ("overlayType", "Knob With Header"), ("scaleType", "Linear"), ("polarityType", "Unipolar"),
         ("showMinusSign", True), ("handleName", "Data")), "0 0 1280 800", focus="Yes")], ignore=True)
-    out = [{"key": "knob overlay", "value": overlay}]
-    for size in KNOB_SIZES:
-        out.append({"key": kname(size), "value": knob_def(kname(size) + ".png", size)})
+    keyboard_def = component(keyboard_widgets)
+    keyboard_def["hideQLinkBounds"] = True
+    out = [{"key": "knob overlay", "value": overlay},
+           {"key": "favourite keyboard", "value": keyboard_def}]
+    for size in knob_sizes:
+        out.append({"key": kname(size), "value": knob_def(size)})
     for w, h in sorted(FIELDS):      # an invisible value slider over a live name: the data wheel, a Q-Link or a drag steps it
         ts = {"version": 1, "font": {"version": 1, "name": "Roboto", "style": "Regular", "height": 20.0}, "colour": "00000000",
               "justification": "horizontallyCentred verticallyCentred", "case": "Original"}
@@ -147,6 +164,55 @@ def definitions():
 def save(im, name):
     im.save(os.path.join(OUT, name))
     return name
+
+
+def rounded_fill(rect, radius, colour):
+    """Cover the straight interior of a rounded panel with two native fills."""
+    x0, y0, x1, y1 = rect
+    return [((x0, y0 + radius, x1, y1 - radius), colour),
+            ((x0 + radius, y0, x1 - radius, y1), colour)]
+
+
+def artwork_rects(mask, rect):
+    """Split only when two tighter image rectangles save enough pixels for another texture."""
+    x0, y0, x1, y1 = rect
+    best_area = (x1 - x0) * (y1 - y0) - 8192
+    best_split = None
+    candidates = [((x0, y0, x, y1), (x, y0, x1, y1)) for x in range(x0 + 24, x1 - 23, 24)]
+    candidates += [((x0, y0, x1, y), (x0, y, x1, y1)) for y in range(y0 + 24, y1 - 23, 24)]
+    for parts in candidates:
+        crops = [mask.crop(part).getbbox() for part in parts]
+        if all(crops):
+            area = sum((r - l) * (b - t) for l, t, r, b in crops)
+            if area < best_area:
+                best_area = area
+                best_split = [(part[0] + l, part[1] + t, part[0] + r, part[1] + b)
+                              for part, (l, t, r, b) in zip(parts, crops)]
+    if best_split:
+        for part in best_split:
+            yield from artwork_rects(mask, part)
+    else:
+        yield rect
+
+
+def page_art(im, name, fills, reference=False):
+    art = im.convert("RGB")
+    if reference:
+        return [picture("bg", (0, 0, *art.size), save(art, name + ".png"))]
+
+    base = Image.new("RGB", art.size, A.RED)
+    pieces = []
+    for i, (rect, colour) in enumerate(fills):
+        base.paste(colour, rect)
+        pieces.append(picture("panel fill %d" % i, rect, colour=hexcol(colour)))
+    red, green, blue = ImageChops.difference(art, base).split()
+    mask = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    rect = mask.getbbox()
+    if rect:
+        for i, crop in enumerate(artwork_rects(mask, rect)):
+            part = "%s_%d" % (name, i)
+            pieces.append(picture(part, crop, save(art.crop(crop), part + ".png")))
+    return pieces
 
 
 def slug(text):
@@ -179,7 +245,7 @@ class Page:
     def __init__(self, name, fn):
         self.name, self.fn = name, fn
         self.art = A.panel()
-        self.kids, self.panels, self.overlay = [], [], []
+        self.kids, self.panels, self.fills = [], [], []
         self.pos = {}                 # key -> (x0, y0, x1, y1) of the control with its caption and value
         self.subs = [[]]              # per sub-tab: [(keys, rect)]
 
@@ -198,23 +264,29 @@ class Page:
         self.kids.append(entry(key, kname(size), {"version": 1, "handleName": "Data"},
                                "%d %d %d %d" % (cx - size // 2, cy - size // 2, size, size), remap=P(key), focus="Yes"))
         self.kids.append(label("%d %d 100 26" % (cx - 50, cy + r + 23), key, 24, hexcol(A.INK), style="Bold"))
-        hw = 62 if size >= KNOB else 56
-        self.pos[key] = (cx - hw, cy - r - (76 if stage else 54), cx + hw, cy + r + 50)
+        hw = max(size // 2, 50)
+        self.pos[key] = (cx - hw, cy - size // 2, cx + hw, cy + r + 49)
 
     def leds(self, key, x, y, w, cap=None, rh=28, labels=None, cols=1, order=None, navy=False, cyc=True):
-        """a choice as the original skin's segmented buttons: one slate button per option, red while it is the choice (radio Buttons)"""
+        """A choice with shared LED images and independently drawn captions."""
         opts = PARAMS[key]["options"]
         names = labels or opts
         order = order or list(range(len(opts)))           # the rows top to bottom, as option indices
         if cap:
             A.caption(self.art, x + w * cols // 2, y - 20, cap, size=15, width=w * cols)
         rows = -(-len(order) // cols)
+        on = save(A.led_option(w, rh, "", True), f"opt_led_{w}_{rh}_on.png")
+        off = save(A.led_option(w, rh, "", False), f"opt_led_{w}_{rh}_off.png")
+        ink, palette = (A.WHITE, "n") if navy else (A.INK, "g")
         for r, i in enumerate(order):
             c, rr = r // rows, r % rows
             bx, by = x + c * w, y + rr * rh
-            ink, t = (A.WHITE, "n") if navy else (A.INK, "g")
-            on = save(A.led_option(w, rh, names[i], True, ink=ink), "opt_%s_%d_%d_%s_on.png" % (slug(names[i]), w, rh, t))
-            off = save(A.led_option(w, rh, names[i], False, ink=ink), "opt_%s_%d_%d_%s_off.png" % (slug(names[i]), w, rh, t))
+            caption = A.led_option(w, rh, names[i], None, ink=ink)
+            box = caption.getbbox()
+            if box:
+                left, top, right, bottom = box
+                path = save(caption.crop(box), f"opt_caption_{slug(names[i])}_{w}_{rh}_{palette}.png")
+                self.kids.append(picture("option caption", (bx + left, by + top, bx + right, by + bottom), path))
             button(self.kids, key, "%d %d %d %d" % (bx, by, w, rh), on, off, bid=i, n=len(opts), name="%s %d" % (key, i))
         bottom = y + rows * rh
         if key + "_next" in LOCK and cyc:              # the Nord panel's button that steps through the options (round)
@@ -243,7 +315,7 @@ class Page:
         button(self.kids, key, "%d %d %d %d" % (cx - w // 2, cy - h // 2, w, h), on, off)
 
     # Q-Link blocks
-    def block(self, keys, rect=None, pad=3):
+    def block(self, keys, rect=None, pad=10):
         ks = [k for k in keys if k]
         if rect is None:
             boxes = [self.pos[k] for k in ks]
@@ -256,9 +328,19 @@ class Page:
 
     def section(self, x0, y0, x1, y1, title):
         A.section(self.art, x0, y0, x1, y1, title)
+        self.fills += rounded_fill((x0, y0, x1 + 1, y1 + 1), 10, A.GREY)
+        if title:
+            self.fills.extend([
+                ((x0 + 10, y0, x1 - 9, y0 + 10), A.SLATE),
+                ((x0, y0 + 10, x1 + 1, y0 + 31), A.SLATE),
+            ])
 
-    def tabs(self, bgfile):
-        kids = [entry("bg", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": bgfile}, "0 0 1280 628")] + self.kids + self.panels + self.overlay
+    def tabs(self, art, has_keyboard):
+        kids = art + self.kids + self.panels
+        if has_keyboard:
+            ind = ["IndexedEnabling/1/2/Parameter %d" % PI("kb_open")]
+            kids.append(entry("favourite keyboard", "favourite keyboard", {"version": 1, "handleName": "Data"},
+                              "0 0 1280 628", ind=ind))
         out = []
         for sub, blocks in enumerate(self.subs):
             groups = ["%d %d %d %d" % (r[0], r[1], r[2] - r[0], r[3] - r[1]) for _, r in blocks]
@@ -303,13 +385,15 @@ def page_main(fn):
     A.lcd(pg.art, x0, y0, x1, y1)
     display_row(pg, x0, y0, y1, [(640, "bank_name", "bank_prev", "bank_next"), (x1, "preset_name", "preset_prev", "preset_next")], 30, aw=40)
     A.dark_panel(pg.art, 8, 112, 776, 620)
+    pg.fills += rounded_fill((8, 112, 777, 621), 10, A.CHAR)
     pg.knob("gain", 80, 204, "MASTER LEVEL", navy=True)
     A.lcd(pg.art, 168, 148, 560, 236)
     display_row(pg, 168, 148, 192, [(560, "loading_status", None, None)], 24)
     display_row(pg, 168, 192, 236, [(560, "engine_stats", None, None)], 24)
     pg.knob("bend_range", 680, 204, "BEND RANGE", navy=True)
-    for i, (k, cap) in enumerate(FAV_KEYS):
-        pg.key(k, 80 + i * 150, 318, cap, w=138, h=40)
+    main_keys = (*FAV_KEYS[:1], ("init_sound", "INIT"), *FAV_KEYS[1:])
+    for i, (k, cap) in enumerate(main_keys):
+        pg.key(k, 72 + i * 128, 318, cap, w=116, h=40)
     pg.kids.append(label("168 238 392 22", "fav_text", 16, hexcol(A.INK_ON_NAVY)))
     # the performance row: every column centred on the same line in the space under the keys (y 344 .. 612)
     yc = 478
@@ -329,9 +413,8 @@ def page_main(fn):
     for i, (k, c) in enumerate(b):
         pg.knob(k, 850 + i * 120, 482, c)
     pg.block([k for k, _ in a]); pg.block([k for k, _ in b])
-    pg.block(["gain", "bend_range", "Portamento", "unison_detune"])
-    pg.block(["bank_index", "preset"], rect=(x0 - 4, y0 - 4, x1 + 4, y1 + 4))
-    keyboard(pg)
+    pg.block(["gain", "bend_range", "Portamento", "unison_detune"], rect=(1, 116, 772, 626))
+    pg.block(["bank_index", "preset"], rect=(x0 - 10, y0 - 10, x1 + 10, y1 + 10))
     return pg
 
 
@@ -383,7 +466,15 @@ def page_banks(fn):
     for i in range(10):
         tile("bank_slot_%d" % (i + 1), 22, ty0 + pitch * i, 282, th)
     pg.section(326, 82, 1270, 620, "programs")
-    pg.kids.append(label("500 84 300 26", "fav_text", 18, hexcol(A.TITLE), "left verticallyCentred", "Bold"))
+    pg.kids.append(label("500 84 202 26", "fav_text", 18, hexcol(A.TITLE), "left verticallyCentred", "Bold"))
+    ImageDraw.Draw(pg.art).text((860, 73), "PAD FAVOURITES", font=A.F(14), fill=A.TITLE, anchor="mt")
+    labels = ("OFF", "1-16", "17-32", "33-48", "49-64")
+    for i, caption in enumerate(labels):
+        x, w, h = 713 + i * 58, 55, 33
+        tag = f"pad_fav_bank_{i}"
+        on = save(A.key_button(w, h, caption, True, dark=True), tag + "_on.png")
+        off = save(A.key_button(w, h, caption, False, dark=True), tag + "_off.png")
+        button(pg.kids, "pad_fav_bank", f"{x} 89 {w} {h}", on, off, i, len(labels), tag)
     for c in range(3):
         for r in range(10):
             tile("patch_slot_%d" % (c * 10 + r + 1), 338 + c * 310, ty0 + pitch * r, 300, th)
@@ -395,18 +486,15 @@ def page_banks(fn):
     stepper(16, 84, 294, 24, "bank_page_text", "bank_page_prev", "bank_page_next", title="BANKS")
     stepper(1006, 84, 258, 24, "patch_page_text", "patch_page_prev", "patch_page_next")
     pg.art = Image.alpha_composite(pg.art, layer)
-    pg.block(["bank_index", "preset"], rect=(x0 - 4, 10, x1 + 4, 70))
-    keyboard(pg)
+    pg.block(["bank_index", "preset"], rect=(x0 - 10, 4, x1 + 10, 76))
     return pg
 
 
 KB_ROWS = [("1234567890", ["kb_bksp"]), ("QWERTYUIOP", []), ("ASDFGHJKL-", []), ("ZXCVBNM", ["kb_space"])]
 
 
-def keyboard(pg):
-    """The naming keyboard for +FAV (Profit-5's): a full-page panel, the name being typed with the maximum length at its right,
-    42 keys; shown while kb_open = 1, over everything else on the page (it is added last)."""
-    ind = ["IndexedEnabling/1/2/Parameter %d" % PI("kb_open")]
+def keyboard(reference):
+    """The shared +FAV overlay. Place each touch button above its caption."""
     panel = A.panel()
     d = ImageDraw.Draw(panel)
     d.rounded_rectangle((20, 8, 1260, 620), 14, fill=A.FRAME + (255,))
@@ -416,17 +504,35 @@ def keyboard(pg):
     A.lcd(panel, 290, 26, 1236, 78)
     mx = A.text_img("MAX %d CHARACTERS" % MAX_CHARS, 15, (255, 150, 140))
     panel.alpha_composite(mx, (1226 - mx.width, 52 - mx.height // 2))
-    pg.overlay.append(entry("kb panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": save(panel.convert("RGB"), "kb_panel.png")},
-                            "0 0 1280 628", ind=ind))
-    pg.overlay.append(entry("kb name", "Label", {"version": 1, "textStyle": text_style(44, hexcol(A.LCD_INK), "left verticallyCentred", "Bold"),
-                                                 "type": "Value", "handleName": "Data"}, "306 26 %d 52" % (1220 - 306 - mx.width - 20), P("fav_name"), ind=ind))
+    if reference:
+        widgets = [picture("kb panel", (0, 0, *panel.size), save(panel.convert("RGB"), "kb_panel.png"))]
+    else:
+        fills = rounded_fill((20, 8, 1261, 621), 14, A.FRAME)
+        fills += rounded_fill((26, 14, 1255, 615), 10, A.CHAR)
+        widgets = [picture("kb background", (0, 0, *panel.size), colour=hexcol(A.RED))]
+        widgets += page_art(panel, "kb_panel", fills)
+    widgets.append(entry("kb name", "Label", {"version": 1, "textStyle": text_style(44, hexcol(A.LCD_INK), "left verticallyCentred", "Bold"),
+                                              "type": "Value", "handleName": "Data"}, "306 26 %d 52" % (1220 - 306 - mx.width - 20), P("fav_name")))
     kw, kh, gap, x0, y0 = 98, 84, 8, 64, 100
+    caps = {}
 
     def kbkey(k, cap, x, y, w):
-        on = save(A.key_cap(w, kh, cap, True), "kb_%s_%d_on.png" % (k, w))
-        off = save(A.key_cap(w, kh, cap, False), "kb_%s_%d_off.png" % (k, w))
-        pg.overlay.append(entry(k, "Button", {"version": 2, "onImage": on, "offImage": off, "buttonId": 1, "numButtonsInGroup": 1,
-                                              "handleName": "Data", "gestureBehaviour": GESTURE}, "%d %d %d %d" % (x, y, w, kh), remap=P(k), ind=ind))
+        b = "%d %d %d %d" % (x, y, w, kh)
+        if reference:
+            on = save(A.key_cap(w, kh, cap, True), "kb_%s_%d_on.png" % (k, w))
+            off = save(A.key_cap(w, kh, cap, False), "kb_%s_%d_off.png" % (k, w))
+        else:
+            if w not in caps:
+                face = save(A.key_cap(w, kh, "", False), "kb_face_%d.png" % w)
+                press = save(A.arrow_image(w, kh, 1, True), "kb_press_%d.png" % w)
+                caps[w] = (face, press)
+            face, on = caps[w]
+            widgets.append(picture(k + " face", (x, y, x + w, y + kh), face))
+            widgets.append(entry(k + " caption", "Label",
+                                 {"version": 1, "textStyle": text_style(34, hexcol(A.WHITE), style="Bold"),
+                                  "type": "Text", "handleName": "Invalid", "text": cap}, b))
+            off = CLEAR
+        button(widgets, k, b, on, off)
     for r, (chars, extra) in enumerate(KB_ROWS):
         y = y0 + r * (kh + gap)
         x = x0 + r * 30
@@ -439,6 +545,7 @@ def keyboard(pg):
     kbkey("kb_shift", "SHIFT", x0, y, 220)
     kbkey("kb_cancel", "CANCEL", 640 - 130, y, 260)
     kbkey("kb_save", "SAVE", 1216 - 260, y, 260)
+    return widgets
 
 
 def page_oscfilter(fn):
@@ -537,7 +644,7 @@ def page_morph(fn):
     for i, bl in enumerate(blocks):
         if i and i % 4 == 0:
             pg.subtab()
-        pg.block(bl, pad=1)
+        pg.block(bl, pad=5)
     return pg
 
 
@@ -549,7 +656,7 @@ def qlinks_for(pages):
     for pg in pages:
         for sub, blocks in enumerate(pg.subs):
             q = {"Q-Link %d" % n: -1 for n in range(1, 17)}
-            column = bool(blocks) and all((r[3] - r[1]) > (r[2] - r[0]) for _, r in blocks)
+            column = pg.name == "AMP/MOD" and sub == 1
             for gi, (keys, _) in enumerate(blocks[:4]):
                 for i, key in enumerate(keys[:4]):
                     q["Q-Link %d" % ((13 + gi - 4 * i) if column else (13 - 4 * gi + i))] = PI(key)
@@ -579,29 +686,44 @@ def sample_text(key):
     return str(p.get("default", ""))
 
 
-def preview(pages, arts, defs, sub=0, keyboard=False):
+def preview(pages, arts, knob_art, keyboard_widgets=None, sub=0):
     os.makedirs(PREVIEW, exist_ok=True)
-    kb = "IndexedEnabling/1/2/Parameter %d" % PI("kb_open")
     for pg in pages:
-        im = Image.open(os.path.join(OUT, arts[pg.name])).convert("RGBA")
+        im = A.panel()
         d = ImageDraw.Draw(im)
-        for e in pg.kids + pg.panels + pg.overlay:
+        widgets = keyboard_widgets if keyboard_widgets is not None else pg.kids + pg.panels
+        for e in arts[pg.name] + widgets:
             cd = e["componentData"]
+            data = cd["data"]
             x, y, w, h = [int(float(v)) for v in e["bounds"]["bounds"].split()]
-            hs = e["bounds"].get("additionalInvalidatingHandles", [])
-            if (kb in hs) != keyboard and (keyboard or kb in hs):
-                continue
             if cd["type"].startswith("nknob"):
-                st = Image.open(os.path.join(OUT, cd["type"] + ".png"))
-                im.alpha_composite(st.crop((0, w * 60, w, w * 61)).convert("RGBA"), (x, y))
-            elif cd["type"] == "Image" and keyboard:
-                im.alpha_composite(Image.open(os.path.join(OUT, cd["data"]["image"])).convert("RGBA"), (x, y))
+                name = cd["type"]
+                if knob_art == "rotating":
+                    body = Image.open(os.path.join(OUT, name + "_body.png")).convert("RGBA")
+                    pointer = Image.open(os.path.join(OUT, name + "_pointer.png")).convert("RGBA")
+                    body.alpha_composite(pointer.rotate(-27, Image.BICUBIC))
+                    im.alpha_composite(body, (x, y))
+                else:
+                    frame = round((int(knob_art) - 1) * 0.6)
+                    with Image.open(os.path.join(OUT, name + ".png")) as strip:
+                        im.alpha_composite(strip.crop((0, h * frame, w, h * (frame + 1))).convert("RGBA"), (x, y))
+            elif cd["type"] == "Image":
+                colour = data["colour"]
+                if colour != "0":
+                    d.rectangle((x, y, x + w - 1, y + h - 1), fill=tuple(bytes.fromhex(colour[2:] + colour[:2])))
+                if data["image"]:
+                    with Image.open(os.path.join(OUT, data["image"])) as raster:
+                        im.alpha_composite(raster.convert("RGBA"), (x, y))
             elif cd["type"] == "Label":
-                key = LOCK[int(e["handle remapping"]["map"][0]["value"].split()[1])]
-                ts = cd["data"]["textStyle"]
+                if data["type"] == "Text":
+                    s = data["text"]
+                else:
+                    key = LOCK[int(e["handle remapping"]["map"][0]["value"].split()[1])]
+                    s = "My Pad_" if key == "fav_name" else sample_text(key)
+                ts = data["textStyle"]
                 cen = "horizontallyCentred" in ts["justification"]
                 col = tuple(int(ts["colour"][i:i + 2], 16) for i in (2, 4, 6))
-                f, s = A.F(int(ts["font"]["height"] * TUI_PX * 1.25), ts["font"]["style"] == "Bold"), ("My Pad_" if key == "fav_name" else sample_text(key))
+                f = A.F(int(ts["font"]["height"] * TUI_PX * 1.25), ts["font"]["style"] == "Bold")
                 if f.getlength(s) > w:
                     while s and f.getlength(s + "...") > w:
                         s = s[:-1]
@@ -617,29 +739,48 @@ def preview(pages, arts, defs, sub=0, keyboard=False):
                     dflt = p["options"].index(dflt)
                 lit = ("options" in p and cd["data"]["numButtonsInGroup"] > 1 and cd["data"]["buttonId"] == dflt) or k in ("Sync", "Distortion")
                 im.alpha_composite(Image.open(os.path.join(OUT, cd["data"]["onImage" if lit else "offImage"])).convert("RGBA"), (x, y))
-        for _, r in (pg.subs[sub] if sub < len(pg.subs) and not keyboard else []):   # the Q-Link outlines (the bounds overlay on)
+        for _, r in (pg.subs[sub] if sub < len(pg.subs) and keyboard_widgets is None else []):
             d.rectangle(r, outline=(255, 255, 255, 200), width=2)
         name = re.sub(r"[^a-z0-9]+", "_", pg.name.lower()).strip("_")
-        im.convert("RGB").save(os.path.join(PREVIEW, "%s%s.png" % (name, "_keyboard" if keyboard else "")))
+        suffix = "_keyboard" if keyboard_widgets is not None else ""
+        im.convert("RGB").save(os.path.join(PREVIEW, "%s%s.png" % (name, suffix)))
 
 
-def main():
+def add_skin_options(parser):
+    parser.add_argument("--knob-art", choices=KNOB_ART, help="knob artwork (default: 101 frames)")
+    parser.add_argument("--reference-art", action="store_true", help="use the original full-page art and keyboard for A/B tests")
+
+
+def main(knob_art=None, reference_art=False, render_preview=False):
+    knob_art = knob_art or DEFAULT_KNOB_ART
+    if knob_art not in KNOB_ART:
+        raise ValueError(f"Unknown knob artwork: {knob_art}")
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
     os.makedirs(OUT)
     save(Image.new("RGBA", (8, 8), (0, 0, 0, 0)), CLEAR)
-    pages, arts, tabs = [], {}, []
+    pages, arts, artwork_defs, tabs = [], {}, [], []
+    keyboard_widgets = keyboard(reference_art)
     for fn, (name, make) in enumerate(PAGES):
         pg = make(fn)
-        arts[name] = save(pg.art.convert("RGB"), "bg_%s.png" % re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_"))
+        art_name = "bg_%s" % re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        arts[name] = page_art(pg.art, art_name, pg.fills, reference_art)
+        art_entries = arts[name]
+        if not reference_art:
+            artwork_defs.append({"key": art_name, "value": component(art_entries, ignore=True)})
+            art_entries = [entry("bg", art_name, {"version": 1, "handleName": "Data"}, "0 0 1280 628")]
         pages.append(pg)
-        tabs += pg.tabs(arts[name])
+        tabs += pg.tabs(art_entries, name in ("MAIN", "BANKS"))
     used = {e["componentData"]["type"] for pg in pages for e in pg.kids if e["componentData"]["type"].startswith("nknob")}
-    for t in sorted(used):                                   # every knob size used gets its strip and component
-        size = int(t[5:])
-        if not os.path.exists(os.path.join(OUT, t + ".png")):
-            save(A.knob_strip(size), t + ".png")
-    globals()["KNOB_SIZES"] = tuple(sorted(int(t[5:]) for t in used))
+    knob_sizes = sorted(int(t[5:]) for t in used)
+    for size in knob_sizes:
+        name = kname(size)
+        if knob_art == "rotating":
+            body, pointer = A.rotating_knob(size)
+            save(body, name + "_body.png")
+            save(pointer, name + "_pointer.png")
+        else:
+            save(A.knob_strip(size, int(knob_art)), name + ".png")
     for pg in pages:   # the Q-Link frames of one sub-tab must not overlap (the MPC draws them all)
         for sub, blocks in enumerate(pg.subs):
             rs = [r for _, r in blocks]
@@ -652,7 +793,7 @@ def main():
     missing = sorted(shown - on_q)
     if missing:
         print("knobs on no Q-Link:", ", ".join(missing))
-    defs = definitions()
+    defs = definitions(keyboard_widgets, knob_sizes, knob_art) + artwork_defs
     tui = {"pageData": {"version": 1, "componentDefinitions": {"version": 2, "importFiles": [], "localComponentDefinitions": defs},
                         "replacementStrings": [], "info": {"version": 1, "type": "CompleteDescription"}, "tabs": tabs}}
     open(os.path.join(OUT, "TUI.json"), "w").write(dump(tui) + "\n")
@@ -666,12 +807,15 @@ def main():
     for f in os.listdir(OUT):
         if f.endswith(".png"):
             assert Image.open(os.path.join(OUT, f)).height <= 16384, "%s is taller than 16384 px" % f
-    if "--preview" in sys.argv:
-        dd = {x["key"]: x["value"] for x in defs}
-        preview(pages, arts, dd)
-        preview([pg for pg in pages if pg.name == "MAIN"], arts, dd, keyboard=True)
+    if render_preview:
+        preview(pages, arts, knob_art)
+        preview([pages[0]], arts, knob_art, keyboard_widgets=keyboard_widgets)
     print("wrote", OUT, "-", len(tabs), "tabs,", len(os.listdir(OUT)), "files")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_skin_options(parser)
+    parser.add_argument("--preview", action="store_true")
+    args = parser.parse_args()
+    main(args.knob_art, args.reference_art, args.preview)

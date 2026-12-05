@@ -141,7 +141,7 @@ namespace dsp56k
 		void op_Do_S(TWord op);
 		void op_DoForever(TWord op);
 		void op_Dor_ea(TWord op);
-		void op_Dor_aa(TWord op)			{ errNotImplemented(op); }
+		void op_Dor_aa(TWord op);
 		void op_Dor_xxx(TWord op);
 		void op_Dor_S(TWord op);
 		void op_DorForever(TWord op);
@@ -154,7 +154,7 @@ namespace dsp56k
 		void op_Extractu_S1S2(TWord op);
 		void op_Extractu_CoS2(TWord op);
 		template<bool BackupCCR> void op_Ifcc(TWord op);
-		void op_Illegal(TWord op)			{ errNotImplemented(op); }
+		void op_Illegal(TWord op);
 		void op_Inc(TWord op);
 		void op_Insert_S1S2(TWord op);
 		void op_Insert_CoS2(TWord op);
@@ -186,7 +186,7 @@ namespace dsp56k
 		void op_Jsset_pp(TWord op);
 		void op_Jsset_qq(TWord op);
 		void op_Jsset_S(TWord op);
-		void op_Lra_Rn(TWord op)		{ errNotImplemented(op); }
+		void op_Lra_Rn(TWord op);
 		void op_Lra_xxxx(TWord op);
 		void op_Lsl_D(TWord op);
 		void op_Lsl_ii(TWord op);
@@ -200,7 +200,7 @@ namespace dsp56k
 		template<Instruction Inst, bool Accumulate, bool Round> void op_Mac_S(TWord op);
 		void op_Maci_xxxx(TWord op);
 		void op_Macr_S1S2(TWord op)		{ alu_multiply(op); }
-		void op_Macri_xxxx(TWord op)	{ errNotImplemented(op); }
+		void op_Macri_xxxx(TWord op);
 		void op_Max(TWord op);
 		void op_Maxm(TWord op);
 		void op_Merge(TWord op);
@@ -228,12 +228,12 @@ namespace dsp56k
 		void op_Movec_S1D2(TWord op);
 		void op_Movec_xx(TWord op);
 		void op_Movem_ea(TWord op);
-		void op_Movem_aa(TWord op)				{ errNotImplemented(op); }
+		void op_Movem_aa(TWord op);
 		void op_Movep_ppea(TWord op);
 		void op_Movep_Xqqea(TWord op);
 		void op_Movep_Yqqea(TWord op);
 		void op_Movep_eapp(TWord op);
-		void op_Movep_eaqq(TWord op)			{ errNotImplemented(op); }
+		void op_Movep_eaqq(TWord op);
 		void op_Movep_Spp(TWord op);
 		void op_Movep_SXqq(TWord op);
 		void op_Movep_SYqq(TWord op);
@@ -279,8 +279,8 @@ namespace dsp56k
 		void op_Tcc_S1D1S2D2(TWord op);
 		void op_Tcc_S2D2(TWord op);
 		void op_Tfr(TWord op);
-		void op_Trap(TWord op)					{ errNotImplemented(op); }
-		void op_Trapcc(TWord op)				{ errNotImplemented(op); }
+		void op_Trap(TWord op);
+		void op_Trapcc(TWord op);
 		void op_Tst(TWord op);
 		void op_Vsl(TWord op)					{ errNotImplemented(op); }
 		void op_Wait(TWord op);
@@ -342,12 +342,12 @@ namespace dsp56k
 		void updateAddressRegisterSubBitreverseN1(const JitReg32& _r, bool _addN);
 
 		template<Instruction Inst, ExpectedBitValue BitValue>
-		void esaiFrameSyncSpinloopBra(TWord op) const;
+		void serialStatusSpinloop(TWord op, bool _loopsToItself) const;
+		void serialStatusSpin(TWord _addr, TWord _bit, bool _waitForSet) const;
+		template<Instruction Inst> void btstSerialStatusSpinloop(TWord op) const;
+		void btstSerialStatusSpin(EMemArea _area, TWord _addr, TWord _bit) const;
 
-		template<Instruction Inst, ExpectedBitValue BitValue>
-		void esaiFrameSyncSpinloopJmp(TWord op) const;
-
-#ifdef HAVE_X86_64
+#ifndef HAVE_ARM64
 		void signed24To56(const JitReg64& _dst, const JitReg64& _src) const;
 #endif
 		constexpr static uint64_t signed24To56(const TWord _src)
@@ -422,7 +422,15 @@ namespace dsp56k
 		template <Instruction Inst, std::enable_if_t<!hasAnyField<Inst, Field_MMM, Field_RRR>() && hasFields<Inst, Field_qqqqqq, Field_S>()>* = nullptr> void writeMem(TWord op, const DspValue& _src);
 		template <Instruction Inst, std::enable_if_t<!hasAnyField<Inst, Field_MMM, Field_RRR>() && hasFields<Inst, Field_pppppp, Field_S>()>* = nullptr> void writeMem(TWord op, const DspValue& _src);
 		template <Instruction Inst, std::enable_if_t<!hasAnyField<Inst, Field_S, Field_s>() && hasFieldT<Inst, Field_aaaaaa>()>* = nullptr> void writeMem(TWord op, EMemArea _area, const DspValue& _src) const;
-		template<Instruction Inst> void writePmem(TWord _op, const DspValue& _src);
+		template <Instruction Inst, std::enable_if_t<hasFields<Inst, Field_MMM, Field_RRR>()>* = nullptr> void writePmem(TWord _op, const DspValue& _src);
+		template <Instruction Inst, std::enable_if_t<!hasAnyField<Inst, Field_MMM, Field_RRR>() && hasFieldT<Inst, Field_aaaaaa>()>* = nullptr> void writePmem(TWord _op, const DspValue& _src);
+		void writePmem(const DspValue& _ea, const DspValue& _src);
+
+		// MOVE(M), shared by the effective address and the absolute short address forms
+		template <Instruction Inst> void movem(TWord op);
+
+		// MPYI, MPYRI, MACI and MACRI: a register times the immediate extension word, accumulated and/or rounded
+		template <Instruction Inst> void mpyImmediate(TWord op, bool _accumulate, bool _round);
 
 		void debugDynamicPeripheralAddressing(const JitRegGP& _offset) const;
 		void readMemOrPeriph(DspValue& _dst, EMemArea _area, const DspValue& _offset, Instruction _inst) const;
@@ -569,13 +577,8 @@ namespace dsp56k
 
 		// decode
 		void decode_cccc(const JitRegGP& _dst, TWord cccc);
-#ifdef HAVE_X86_64
-		asmjit::x86::CondCode decode_cccc(TWord cccc);
-		static asmjit::x86::CondCode reverseCC(asmjit::x86::CondCode cccc);
-#else
-		asmjit::arm::CondCode decode_cccc(TWord cccc);
-		static asmjit::arm::CondCode reverseCC(asmjit::arm::CondCode cccc);
-#endif
+		JitCondCode decode_cccc(TWord cccc);
+		static JitCondCode reverseCC(JitCondCode cccc);
 		void decode_dddddd_read(DspValue& _dst, TWord _dddddd);
 		void decode_dddddd_write(TWord _dddddd, const DspValue& _src, bool _sourceIs8Bit = false);
 		DspValue decode_dddddd_ref(TWord _dddddd, bool _read = false, bool _write = true) const;
@@ -657,6 +660,7 @@ namespace dsp56k
 		template<Instruction Inst> void move_L(TWord op);
 		template<Instruction Inst> void movep_qqea(TWord op, EMemArea _area);
 		template<Instruction Inst> void movep_sqq(TWord op, EMemArea _area);
+		template<Instruction Inst> void movep_Pea(TWord op, EMemArea _periphArea, TWord _periphAddress);
 
 		void copy24ToDDDDDD(TWord _dddddd, bool _usePooledTemp, const std::function<void(DspValue&)>& _readCallback, bool _readReg = false);
 		template<Instruction Inst> void copy24ToDDDDDD(TWord opA, TWord _dddddd, bool _usePooledTemp, const std::function<void(DspValue&)>& _readCallback);
@@ -667,6 +671,7 @@ namespace dsp56k
 		void do_start(const DspValue* _lc, TWord _addr);
 		void do_end(const RegGP& _temp);
 		void emitLoopEndBeforeBranch(bool _loopStartIsBlockStart, bool _loopIsForever, TWord _blockPc, TWord _pcAfterBranch);
+		void jumpIfNotLoopEnd(const asmjit::Label& _target, const JitReg32& _sr, const JitReg32& _la, const JitReg32& _temp, TWord _loopEnd);
 		void setPushPCFromReg(const bool _v) { m_pushPCFromReg = _v; }
 		void do_end();
 		void rep_exec(TWord _lc);

@@ -27,9 +27,33 @@ namespace dsp56k
 
 	JitBlock::~JitBlock() = default;
 
-	void JitBlock::getInfo(JitBlockInfo& _info, const DSP& _dsp, const TWord _pc, const JitConfig& _config, const MmuArray<JitCacheEntry>& _cache, const std::set<TWord>& _volatileP, const std::map<TWord, TWord>& _loopStarts, const std::set<TWord>& _loopEnds)
+	TWord JitBlock::getInstructionLength(const DSP& _dsp, const TWord _pc)
 	{
 		const auto& opcodes = _dsp.opcodes();
+
+		TWord opA, opB;
+		_dsp.memory().getOpcode(_pc, opA, opB);
+
+		Instruction instA, instB;
+		opcodes.getInstructionTypes(opA, instA, instB);
+
+		const auto length = Opcodes::getOpcodeLength(opA, instA, instB);
+
+		if(!(Opcodes::getFlags(instA, instB) & (OpFlagRepDynamic | OpFlagRepImmediate)))
+			return length;
+
+		TWord repA, repB;
+		_dsp.memory().getOpcode(_pc + length, repA, repB);
+
+		return length + opcodes.getOpcodeLength(repA);
+	}
+
+	void JitBlock::getInfo(JitBlockInfo& _info, const DSP& _dsp, const TWord _pc, const JitConfig& _config, const MmuArray<JitCacheEntry>& _cache, const std::set<TWord>& _volatileP, const std::map<TWord, TWord>& _loopStarts, const std::set<TWord>& _loopEnds, std::vector<TWord>* _opCycles/* = nullptr*/)
+	{
+		const auto& opcodes = _dsp.opcodes();
+
+		if(_opCycles)
+			_opCycles->clear();
 
 		const bool isFastInterrupt = _pc < Vba_End;
 
@@ -45,7 +69,6 @@ namespace dsp56k
 
 		auto& numWords = _info.memSize;
 		auto& numInstructions = _info.instructionCount;
-		auto& numCycles = _info.cycleCount;
 
 		auto& terminationReason = _info.terminationReason;
 
@@ -91,10 +114,33 @@ namespace dsp56k
 			if(isForeverLoop(_pc - 2))
 				_info.addFlag(JitBlockInfo::Flags::IsLoopForever);
 		}
-		else
+
+		/*	There is no useful converse check here. That the top of the system stack holds this PC does
+			not make the block a loop body begin, and the three things it would have to be compared
+			against drift apart legitimately:
+
+			- the stack is shared by DO, JSR/BSR and interrupts, so its top entry is a loop start only
+			  when the last push came from a DO;
+			- m_loops is filled when a block containing a DO is COMPILED and dropped again by
+			  removeLoop, which a write to the P memory holding that DO triggers;
+			- the P memory a loop was built from can be replaced while the loop is still live in LA/LC
+			  and on the stack. A host that reloads a DSP program does exactly that: observed with
+			  LA=$71a and LC=$8e6 naming a live loop while P:$717-$719 had already been cleared to zero.
+
+			An assertion on the converse used to live here and had already grown a carve-out for PC 0,
+			which is the same false positive from an uninitialised stack.
+		*/
+
+		// true if any P word in [_begin, _end) belongs to a block already
+		auto isExistingCode = [&_cache](const TWord _begin, const TWord _end)
 		{
-			assert(_pc == 0 || _pc != hiword(_dsp.regs().ss[_dsp.ssIndex()]).toWord());
-		}
+			for(auto pc = _begin; pc < _end && pc < _cache.size(); ++pc)
+			{
+				if(_cache[pc].block)
+					return true;
+			}
+			return false;
+		};
 
 		auto writesM = RegisterMask::None;
 		auto readsM = RegisterMask::None;
@@ -109,9 +155,14 @@ namespace dsp56k
 				break;
 			}
 
-			// never overwrite code that already exists
-			if(pc < _cache.size() && _cache[pc].block)
+			/*	Never overwrite code that already exists, with any word of the instruction. A block can start on what is an
+				extension word here, or on the instruction that a REP repeats: code jumped there, or P memory was rewritten
+				with that word unchanged, which memWriteP does not report, so the block stayed. Two blocks cannot own one
+				word. The first instruction of a block is always clear, JitBlockChain::create makes room for it.
+			*/
+			if(isExistingCode(pc, pc + getInstructionLength(_dsp, pc)))
 			{
+				assert(numInstructions && "JitBlockChain::create makes room for the first instruction of a block");
 				terminationReason = JitBlockInfo::TerminationReason::ExistingCode;
 				break;
 			}
@@ -130,6 +181,11 @@ namespace dsp56k
 			auto read = RegisterMask::None;
 
 			Opcodes::getRegisters(written, read, opA, instA, instB);
+
+			// A DO loads LA from its own operand and ENDDO restores the enclosing loop's, both agree with the loop registry.
+			// Any other LA write can move the end of the running loop, see Jit::checkLoopEnd.
+			if(any(written, RegisterMask::LA) && !(flags & OpFlagDo) && instA != Enddo)
+				_info.addFlag(JitBlockInfo::Flags::WritesLA);
 
 			/*	JitOps::rep_exec emits the repeated instruction as part of the REP and continues after both,
 				so the two have to be scanned as one. Scanned separately, anything that ends a block between
@@ -222,17 +278,26 @@ namespace dsp56k
 
 			numWords += Opcodes::getOpcodeLength(opA, instA, instB);
 			++numInstructions;
-			numCycles += calcCycles(instA, instB, pc, opA, _dsp.memory().getBridgedMemoryAddress(), 1);
+
+			if(_opCycles)
+				_opCycles->push_back(calcCycles(instA, instB, pc, opA, _dsp.memory().getBridgedMemoryAddress(), 1) + repeatedCycles);
 
 			if(repeatedLength)
 			{
 				numWords += repeatedLength;
 				++numInstructions;
-				numCycles += repeatedCycles;
 			}
 
 			if(getLoopEndAddr(_info.loopEnd, instA, pc, opB))
+			{
 				_info.loopBegin = pc;
+
+				// An LA write moved this loop's end in the registry while it ran. Running the DO again loads LA from the
+				// operand, and only a check after the block can take that back into the registry.
+				const auto it = _loopStarts.find(pc);
+				if(it != _loopStarts.end() && it->second != _info.loopEnd)
+					_info.addFlag(JitBlockInfo::Flags::LoopEndMoved);
+			}
 
 			if(!isRep)
 			{
@@ -294,6 +359,8 @@ namespace dsp56k
 				}
 			}
 
+			const auto writesPMem = writesToPMemory(instA, opA) || writesToPMemory(instB, opA);
+
 			// always terminate block if loop end has reached
 			if(_loopEnds.find(_pc + numWords) != _loopEnds.end())
 			{
@@ -312,11 +379,14 @@ namespace dsp56k
 				*/
 				assert(!(_dsp.regs().sr.var & SR_LF) || (_pc + numWords) == static_cast<TWord>(_dsp.regs().la.var + 1));
 				terminationReason = JitBlockInfo::TerminationReason::LoopEnd;
+				// The loop end wins over the P write as the reason, but the write still has to be reported
+				if(writesPMem)
+					_info.addFlag(JitBlockInfo::Flags::WritesPMemAtLoopEnd);
 				markForeverLoopEndingAt(_pc + numWords);
 				break;
 			}
 
-			if(writesToPMemory(instA, opA) || writesToPMemory(instB, opA))
+			if(writesPMem)
 			{
 				terminationReason = JitBlockInfo::TerminationReason::WritePMem;
 				break;
@@ -380,7 +450,7 @@ namespace dsp56k
 
 		uint32_t blockFlags = 0;
 
-		getInfo(info, dsp(), _pc, m_config, _cache, _volatileP, _loopStarts, _loopEnds);
+		getInfo(info, dsp(), _pc, m_config, _cache, _volatileP, _loopStarts, _loopEnds, &m_opCycles);
 
 		const auto pcNext = _pc + info.memSize;
 
@@ -406,13 +476,19 @@ namespace dsp56k
 		uint32_t& ccrWrite = info.ccrWrite;
 		uint32_t& ccrOverwrite = info.ccrOverwrite;
 
-		_rt.m_encodedCycles = info.cycleCount;
+		// counted up per instruction, so that we know how much of the block runs before each of them
+		_rt.m_encodedCycles = 0;
 
 		TWord pMemSize = 0;
+		size_t opIndex = 0;
+		m_peripheralAccesses.clear();
 
 		while(pMemSize < info.memSize)
 		{
 			opPC = _pc + pMemSize;
+
+			const PeripheralAccess opStart{m_asm.cursor(), _rt.m_encodedInstructionCount, _rt.m_encodedCycles};
+			m_opAccessesPeripherals = false;
 
 			m_dsp.memory().getOpcode(opPC, opA, opB);
 
@@ -490,12 +566,16 @@ namespace dsp56k
 			}
 
 			blockFlags |= ops.getResultFlags();
-			
+
+			if(m_opAccessesPeripherals)
+				m_peripheralAccesses.push_back(opStart);
+
 			_rt.m_singleOpWordA = opA;
 			_rt.m_singleOpWordB = opB;
 
 			pMemSize += ops.getOpSize();
 			++_rt.m_encodedInstructionCount;
+			_rt.m_encodedCycles += m_opCycles[opIndex++];
 
 			_rt.m_lastOpSize = ops.getOpSize();
 
@@ -507,14 +587,20 @@ namespace dsp56k
 			ccrOverwrite |= ccrO;
 		}
 
+		assert(opIndex == m_opCycles.size());
 		assert(_rt.getEncodedCycleCount() >= _rt.getEncodedInstructionCount());
+
+		auto* const cursorAfterOps = m_asm.cursor();
 
 		if (info.terminationReason == JitBlockInfo::TerminationReason::PopPC)
 			blockFlags |= JitOps::PopPC;
 
 		const auto isLoopStart = info.hasFlag(JitBlockInfo::Flags::IsLoopBodyBegin);
 		const auto isLoopEnd = info.terminationReason == JitBlockInfo::TerminationReason::LoopEnd;
-		const auto isLoopBody = isLoopStart && isLoopEnd;
+		// A P write is reported after the block returns and only the last address is kept, and a block is compiled for the
+		// addressing and SR modes at its start and switches to code for a changed mode only after it returns, so a loop
+		// that writes P memory, an Mn or the MR must not iterate inside the block
+		const auto isLoopBody = isLoopStart && isLoopEnd && !info.hasFlag(JitBlockInfo::Flags::WritesPMemAtLoopEnd) && !info.hasFlag(JitBlockInfo::Flags::ModeChange);
 		const auto isLoopForever = info.hasFlag(JitBlockInfo::Flags::IsLoopForever) != 0;
 
 		bool childIsConditional = false;
@@ -535,7 +621,9 @@ namespace dsp56k
 
 				if (branchTarget != g_invalidAddress)
 				{
-					assert(branchTarget == g_dynamicAddress || branchTarget < m_dsp.memory().sizeP());
+					// A branch out of P memory - back into a bootstrap ROM that is not emulated, which a device then stands
+					// in for - is fine as long as blocks are not linked: getChildBlock() does not look at the target then
+					assert(branchTarget == g_dynamicAddress || branchTarget < m_dsp.memory().sizeP() || !m_config.linkJitBlocks);
 
 					const auto pcLast = pcFirst + pMemSize;
 
@@ -587,9 +675,35 @@ namespace dsp56k
 			}
 		}
 
-		m_asm.setCursor(cursorInsertIncreaseInstructionCount);
-		increaseInstructionCount(asmjit::Imm(_rt.getEncodedInstructionCount()));
-		increaseCycleCount(asmjit::Imm(_rt.getEncodedCycleCount()));
+		/*	A block adds the instructions and cycles that it runs when it starts. An instruction that accesses a peripheral
+			lets the peripherals catch up first (Jitmem::execPeripheralsWithinBlock), and for that the counts have to be
+			exact when it runs. In a block that has such instructions, the counts are added in pieces instead: each one
+			right before such an instruction, and the rest after the last instruction of the block.
+		*/
+		auto addCounts = [this](asmjit::BaseNode* _cursor, const TWord _instructions, const TWord _cycles)
+		{
+			m_asm.setCursor(_cursor);
+			increaseInstructionCount(asmjit::Imm(_instructions));
+			increaseCycleCount(asmjit::Imm(_cycles));
+		};
+
+		TWord countedInstructions = 0;
+		TWord countedCycles = 0;
+
+		for (const auto& access : m_peripheralAccesses)
+		{
+			if(access.instructions == countedInstructions)
+				continue;
+
+			addCounts(access.cursor, access.instructions - countedInstructions, access.cycles - countedCycles);
+
+			countedInstructions = access.instructions;
+			countedCycles = access.cycles;
+		}
+
+		addCounts(m_peripheralAccesses.empty() ? cursorInsertIncreaseInstructionCount : cursorAfterOps,
+			_rt.getEncodedInstructionCount() - countedInstructions, _rt.getEncodedCycleCount() - countedCycles);
+
 		m_asm.setCursor(m_asm.lastNode());
 
 		auto jumpIfLoop = [&](const asmjit::Label& _ifTrue, const JitReg32& _regPC, const JitReg32& _regLC, const JitReg32& _temp)
@@ -612,6 +726,23 @@ namespace dsp56k
 			{
 				assert(asmjit::Support::isPowerOf2(m_config.maxDoIterations));
 				m_asm.test_(_regLC, asmjit::Imm(m_config.maxDoIterations-1));
+				m_asm.jz(skip);
+			}
+
+			// while an interrupt is queued, leave at this iteration boundary and let the dispatcher take it
+			if(m_config.doLoopExitOnPendingInterrupt)
+			{
+				const auto* execInterrupts = asmjit::func_as_ptr(&dspExecInterrupts);
+				const RegGP func(*this);
+#ifdef HAVE_ARM64
+				const RegGP expected(*this);
+				m_asm.mov(r64(func), m_mem.makePtr(r64(func), &m_dsp.getInterruptFunc(), sizeof(uint64_t)));
+				m_asm.mov(r64(expected), asmjit::Imm(execInterrupts));
+				m_asm.cmp(r64(func), r64(expected));
+#else
+				m_asm.mov(r64(func), asmjit::Imm(execInterrupts));
+				m_asm.cmp(m_dspRegPool.makeDspPtr(&m_dsp.getInterruptFunc(), sizeof(uint64_t)), r64(func));
+#endif
 				m_asm.jz(skip);
 			}
 
@@ -671,7 +802,7 @@ namespace dsp56k
 			RegGP temp(*this);
 
 			const auto& sr = r32(m_dspRegPool.get(PoolReg::DspSR, true, true));
-			                 r32(m_dspRegPool.get(PoolReg::DspLA, true, true));	// we don't use it here but do_end does
+			const auto& la = r32(m_dspRegPool.get(PoolReg::DspLA, true, true));
 			const auto& lc = r32(m_dspRegPool.get(PoolReg::DspLC, true, true));
 
 			m_dspRegPool.lock(PoolReg::DspSR);
@@ -680,10 +811,7 @@ namespace dsp56k
 
 			DSPReg pc(*this, PoolReg::DspPC, true, true);
 
-			// check loop flag
-
-			m_asm.bitTest(sr, SRB_LF);
-			m_asm.jz(skip);
+			ops.jumpIfNotLoopEnd(skip, sr, la, r32(temp), pcNext);
 
 			/*	A DO FOREVER never ends on the loop counter - it does not even load one - and is
 				left only by ENDDO. Which kind of loop this is was settled when the block was

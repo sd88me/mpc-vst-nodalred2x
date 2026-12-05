@@ -9,14 +9,18 @@
 # MPC_VST: mpc-vst-plugins with tools/release.py and tools/sdk_zip.py.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-MPC_VST="${MPC_VST:-$HOME/mpc-vst-plugins-postlaunch}"
+cd "$here"
+MPC_VST="${MPC_VST:-$HOME/mpc-vst-plugins}"
 [ -f "$MPC_VST/tools/release.py" ] && [ -f "$MPC_VST/tools/sdk_zip.py" ] || { echo "need mpc-vst-plugins with tools/sdk_zip.py (MPC_VST)" >&2; exit 1; }
 DIR="sd88me - VST - NodalRed2x"; SRC="$here/build/sdk/$DIR"
 [ -f "$SRC/VST/nodalred2x-arm64.so" ] || { echo "missing $SRC: run ./build-sdk.sh first" >&2; exit 1; }
+python3 "$here/tools/validate_sdk.py" "$SRC" --strict
 VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC/plugin.json")
+EXPECTED=$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')
+[ "$VER" = "$EXPECTED" ] || { echo "staged version $VER differs from plugin.json ($EXPECTED): rebuild first" >&2; exit 1; }
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if m["uid"]=="NodR" and "Beta" not in m["name"] else "not the release identity")' "$SRC/plugin.json"
 out="$here/dist"; mkdir -p "$out"
-st="$here/build/catalog/aarch64"; rm -rf "$st"; mkdir -p "$st/$DIR" "$st/extra"
+st="build/catalog/aarch64"; rm -rf "$st"; mkdir -p "$st/$DIR" "$st/extra"
 cp -r "$SRC/Plugin Skins" "$SRC/version.xml" "$st/$DIR/"
 python3 - "$SRC/plugin.json" "$st/$DIR/plugin.json" <<'PY'
 import json, sys
@@ -26,7 +30,8 @@ m["file64"] = "nodalred2x.so"
 json.dump(m, open(sys.argv[2], "w"), indent=2)
 PY
 cp "$SRC/VST/nodalred2x-arm64.so" "$st/nodalred2x.so"
-cp -r "$here/release/nodalred2x/." "$st/extra/"; cp "$here/LICENSE" "$here/CREDITS.md" "$st/extra/"
+cp -r "$here/release/nodalred2x/." "$st/extra/"
+cp "$SRC/LICENSE" "$SRC/CREDITS.md" "$SRC/MPC-Plugin-SDK-LICENSE.txt" "$st/extra/"
 # nothing of the user's may ride along: only the placeholders
 if find "$st" -type f | grep -v -E 'PUT_(NORDLEAD2X_ROM|SOUND_SETS)_HERE\.txt$' | grep -i -E '/(roms|banks)/|\.(bin|syx|mid)$|favourites'; then
   echo "refusing: user files in the package" >&2; exit 1
@@ -40,9 +45,11 @@ python3 "$MPC_VST/tools/release.py" --so "$st/nodalred2x.so" --skin "$st/$DIR" -
   --about "Clavia Nord Lead 2x emulation (gearmulator) with a native MPC panel, a starter bank plus your own sound sets, RANDOM and named favourites." \
   -o "$st/dist"
 z=$(ls "$st/dist"/*.zip); cp "$z" "$out/NodalRed2x-$VER-mpc-aarch64.zip"
-python3 "$here/tools/scrub_zip.py" "$out/NodalRed2x-$VER-mpc-aarch64.zip"
 python3 "$MPC_VST/tools/catalog_check.py" "$out/NodalRed2x-$VER-mpc-aarch64.zip" --catalog --require-portable --expect-id nodalred2x --expect-repo sd88me/mpc-vst-nodalred2x
 python3 "$MPC_VST/tools/sdk_zip.py" "$out/NodalRed2x-$VER-mpc-sdk.zip" "$out/NodalRed2x-$VER-mpc-aarch64.zip"
+python3 -m zipfile -e "$out/NodalRed2x-$VER-mpc-sdk.zip" "$st/sdk-check"
+python3 "$here/tools/validate_sdk.py" "$st/sdk-check/$DIR" --strict
+cmp "$SRC/VST/nodalred2x-arm64.so" "$st/sdk-check/$DIR/nodalred2x-arm64.so"
 for f in "$out/NodalRed2x-$VER-mpc-aarch64.zip" "$out/NodalRed2x-$VER-mpc-sdk.zip"; do   # last guard: no ROM-like file in either zip
   if python3 -I -m zipfile -l "$f" | grep -i -E '\.(bin|syx|rom)\b|\.mid\b|favourites' | grep -v PUT_; then echo "refusing: a user or ROM-like file in $f" >&2; exit 1; fi
 done

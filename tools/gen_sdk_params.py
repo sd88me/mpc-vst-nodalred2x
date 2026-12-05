@@ -35,6 +35,10 @@ CYCLE = [k[:-len("__open")] for k in LOCK if k.endswith("__open")]
 _names = {p["key"]: p["name"] for p in P}
 APPENDED += [(k + "_next", "Next " + _names[k], 0, 1, 0, 1 | 4096 | 512) for k in CYCLE]
 
+APPENDED.append(("init_sound", "INIT", 0, 1, 0, 1 | 512))
+
+APPENDED.append(("pad_fav_bank", "Pad Favourites", 0, 4, 0, 4096 | 512))
+
 keys = [p["key"] for p in P]
 popups = [k[:-len("__open")] for k in LOCK[len(keys):len(keys) + NPOP]]
 expect = keys + [k + "__open" for k in popups] + [a[0] for a in APPENDED]
@@ -121,6 +125,7 @@ for a in APPENDED:
 out += ["static const char *const g_popups[] = {%s};" % ", ".join(json.dumps(k) for k in popups)]
 out += ["", "static const PSpec g_pspecs[] = {"] + rows + ["};",
         "static const int kNumParams = %d;" % len(LOCK),
+        "static const int kPadFavBank = %d;" % LOCK.index("pad_fav_bank"),
         "static const int kNumEngineParams = %d;   // 0 .. this - 1 are the engine's keys" % len(P),
         "static const int kUiParam = %d;            // ui_open: 0 closed, k + 1 = pick-list of g_popups[k]" % len(P),
         "static const int kNumPopups = %d;" % len(popups),
@@ -135,5 +140,6 @@ out += ["", "static const PSpec g_pspecs[] = {"] + rows + ["};",
         "static const int kCycleFirst = %d, kCycleCount = %d;   // <choice>_next: the next option of g_cycleTarget[k]" % (LOCK.index(CYCLE[0] + "_next"), len(CYCLE)),
         "static const int g_cycleTarget[] = {%s};" % ", ".join(str(idx[k]) for k in CYCLE),
         ""]
-open(os.path.join(ROOT, "src", "params_gen.h"), "w").write("\n".join(out))
+with open(os.path.join(ROOT, "src", "params_gen.h"), "w", encoding="utf-8", newline="\n") as header:
+    header.write("\n".join(out))
 print("src/params_gen.h: %d params (%d engine, ui_open, %d reserved, %d appended)" % (len(LOCK), len(P), len(popups) - 1, len(APPENDED)))

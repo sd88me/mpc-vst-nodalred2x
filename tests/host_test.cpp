@@ -6,6 +6,7 @@
 #include "mpc_vst2_abi.h"
 #include "params_gen.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,12 +21,14 @@ extern "C" AEffect* VSTPluginMain(audioMasterCallback);
 extern "C" void nodalred2x_dbg_tick(AEffect*);
 extern "C" int nodalred2x_dbg_ready(AEffect*);
 extern "C" int nodalred2x_dbg_engine(AEffect*, const char*, char*, int);
+extern "C" void nodalred2x_dbg_bounce_time(AEffect*, int64_t);
 
 static std::atomic<int> g_automate[kNumParams];
 static std::atomic<int> g_updateDisplay{0};
 static int g_fail = 0;
 static VstTimeInfo g_time;
 static bool g_giveTime = false;
+static VstIntPtr g_processLevel = 0;
 
 static VstIntPtr host(AEffect*, VstInt32 op, VstInt32 idx, VstIntPtr, void*, float)
 {
@@ -33,6 +36,7 @@ static VstIntPtr host(AEffect*, VstInt32 op, VstInt32 idx, VstIntPtr, void*, flo
     if (op == audioMasterVersion) return 2400;
     if (op == audioMasterUpdateDisplay) g_updateDisplay++;
     if (op == audioMasterGetTime) return g_giveTime ? (VstIntPtr)&g_time : 0;
+    if (op == audioMasterGetCurrentProcessLevel) return g_processLevel;
     return 0;
 }
 
@@ -66,7 +70,8 @@ static void recWav(const char* name, const std::vector<float>& v, int sr)
     std::fwrite(v.data(), 4, v.size(), f);
     std::fclose(f);
 }
-static void run(AEffect* e, int blocks, const std::vector<std::vector<uint8_t>>& midi = {}, int frames = 128)
+static void run(AEffect* e, int blocks, const std::vector<std::vector<uint8_t>>& midi = {},
+                int frames = 128, bool paced = true, int midiOffset = 0)
 {
     std::vector<float> L((size_t)frames), R((size_t)frames);
     float* out[2] = {L.data(), R.data()};
@@ -84,16 +89,20 @@ static void run(AEffect* e, int blocks, const std::vector<std::vector<uint8_t>>&
             {
                 std::memset(&ev[k], 0, sizeof ev[k]);
                 ev[k].type = kVstMidiType; ev[k].byteSize = sizeof(VstMidiEvent);
+                ev[k].deltaFrames = midiOffset;
                 for (size_t j = 0; j < 3 && j < midi[k].size(); j++) ev[k].midiData[j] = (char)midi[k][j];
                 evs->events[k] = reinterpret_cast<VstEvent*>(&ev[k]);
             }
             e->dispatcher(e, effProcessEvents, 0, 0, evs, 0);
         }
         e->processReplacing(e, nullptr, out, frames);
-        if (g_giveTime) g_time.ppqPos += frames * g_time.tempo / 60.0 / g_time.sampleRate;
+        if (g_giveTime) {
+            g_time.ppqPos += frames * g_time.tempo / 60.0 / g_time.sampleRate;
+            g_time.samplePos += frames;
+        }
         if (g_rec) for (int i = 0; i < frames; i++) { g_rec->push_back(L[i]); g_rec->push_back(R[i]); }
         for (int i = 0; i < frames; i++) { acc += (double)L[i] * L[i] + (double)R[i] * R[i]; n += 2; g_peak = std::max(g_peak, (double)std::max(std::fabs(L[i]), std::fabs(R[i]))); }
-        std::this_thread::sleep_for(std::chrono::microseconds(2900 * frames / 128));
+        if (paced) std::this_thread::sleep_for(std::chrono::microseconds(2900 * frames / 128));
     }
     g_rms = n ? std::sqrt(acc / n) : 0;
 }
@@ -118,6 +127,74 @@ static bool waitReady(AEffect* e)
     nodalred2x_dbg_tick(e);
     return nodalred2x_dbg_ready(e);
 }
+
+static unsigned dropouts(AEffect* e)
+{
+    unsigned count = 0;
+    std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %u", &count);
+    return count;
+}
+
+static void bounceTest(int rate, VstIntPtr level)
+{
+    constexpr int frames = 128;
+    std::printf("== two-instance bounce at %d Hz, process level %lld\n", rate, static_cast<long long>(level));
+    AEffect* pair[] = {open("bounce A", rate), open("bounce B", rate)};
+    const bool ready = waitReady(pair[0]) && waitReady(pair[1]);
+    CHECK(ready, "both instances are ready");
+    if (ready) {
+        g_time = {};
+        g_time.sampleRate = rate;
+        g_time.tempo = 120;
+        g_giveTime = true;
+        g_processLevel = level;
+        int64_t time = 0;
+        for (int take = 0; take < 3; take++) {
+            const unsigned before[] = {dropouts(pair[0]), dropouts(pair[1])};
+            for (AEffect* e : pair) {
+                e->dispatcher(e, effStopProcess, 0, 0, nullptr, 0);
+                e->dispatcher(e, effSetBlockSize, 0, frames, nullptr, 0);
+                e->dispatcher(e, effStartProcess, 0, 0, nullptr, 0);
+            }
+            g_time.flags = kVstTempoValid | kVstPpqPosValid;
+            bool audible[] = {true, true};
+            // Cancel once during preroll, then during the held note, then complete a full take.
+            const int blocks = take == 0 ? 0 : (take == 1 ? 64 : 208);
+            for (int b = -6; b < blocks; b++) {
+                if (b == 0) {
+                    time += 80000000;
+                    g_time.flags |= kVstTransportPlaying;
+                }
+                for (int i = 0; i < 2; i++) {
+                    g_time.samplePos = b * frames;
+                    g_time.ppqPos = std::max(0., g_time.samplePos * 2. / rate);
+                    nodalred2x_dbg_bounce_time(pair[i], time);
+                    const auto on = static_cast<uint8_t>(60 + 7 * i);
+                    if (b == 0) run(pair[i], 1, {{0x90, on, 100}}, frames, false, 37);
+                    else if (b == 176) run(pair[i], 1, {{0x80, on, 0}}, frames, false, 91);
+                    else run(pair[i], 1, {}, frames, false);
+                    if (b >= 40 && b < 160) audible[i] &= std::isfinite(g_rms) && g_rms > 1e-4;
+                }
+                time += 100000;
+            }
+            for (int i = 0; i < 2; i++) {
+                pair[i]->dispatcher(pair[i], effStopProcess, 0, 0, nullptr, 0);
+                CHECK(dropouts(pair[i]) == before[i], "take %d instance %d had zero render underruns", take + 1, i + 1);
+                if (take > 0) CHECK(audible[i], "take %d instance %d has continuous held audio", take + 1, i + 1);
+            }
+        }
+        g_giveTime = false;
+        g_processLevel = 2;
+        for (AEffect* e : pair) {
+            nodalred2x_dbg_bounce_time(e, -1);
+            run(e, 128, {{0x90, 67, 100}});
+            CHECK(std::isfinite(g_rms) && g_rms > 1e-3, "live notes return after bounce");
+            run(e, 32, {{0x80, 67, 0}});
+        }
+        g_processLevel = 0;
+    }
+    for (AEffect* e : pair) close(e);
+}
 static std::vector<uint8_t> chunk(AEffect* e)
 {
     void* p = nullptr;
@@ -140,8 +217,9 @@ int main(int argc, char** argv)
     a->dispatcher(a, effGetEffectName, 0, 0, name, 0);
     CHECK(a->uniqueID == (VstInt32)0x4e6f6452, "uid NodR (%08x)", (unsigned)a->uniqueID);
     CHECK(!std::strcmp(name, NR2X_EXPECT_NAME), "name \"%s\"", name);
-    CHECK(a->numParams == kNumParams && a->numParams == 207, "207 params: 0.1.0's 149 + RANDOM, the naming keyboard, 13 cycle keys (%d)", a->numParams);
-    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 200, "version 200 (0.2.0)");
+    CHECK(a->numParams == kNumParams && a->numParams == 209 && idx("init_sound") == 207 && idx("pad_fav_bank") == 208,
+          "209 parameters, with INIT and Pad Favourites appended (%d)", a->numParams);
+    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 300, "version 300 (0.3.0)");
     {
         int bad = 0, i = 0;
         FILE* f = std::fopen("params.lock", "r");
@@ -151,11 +229,11 @@ int main(int argc, char** argv)
             line[std::strcspn(line, "\r\n")] = 0;
             if (!line[0]) continue;
             const bool slot = i >= kNumEngineParams && i < kNumEngineParams + kNumPopups;
-            if (slot ? !std::strstr(line, "__open") : std::strcmp(line, g_pspecs[i].key) != 0) bad++;
+            if (i >= kNumParams || (slot ? !std::strstr(line, "__open") : std::strcmp(line, g_pspecs[i].key) != 0)) bad++;
             i++;
         }
         if (f) std::fclose(f);
-        CHECK(f && bad == 0 && i == 207, "order = params.lock (%d keys, %d differ)", i, bad);
+        CHECK(f && bad == 0 && i == kNumParams, "order = params.lock (%d keys, %d differ)", i, bad);
         CHECK(!std::strcmp(g_pspecs[149].key, "random_patch"), "149 = random_patch (appended)");
         CHECK(!std::strcmp(g_pspecs[0].key, "bank_index") && !std::strcmp(g_pspecs[136].key, "ui_open"), "0 = bank_index, 136 = ui_open");
     }
@@ -353,6 +431,17 @@ int main(int argc, char** argv)
             CHECK((int)t.size() == kFavNameMax + 1 || (int)t.size() <= kFavNameMax + 1, "the name stops at %d characters (\"%s\")", kFavNameMax, t.c_str());
             key(a, idx("kb_cancel"));
         }
+        a->setParameter(a, CUT, norm(CUT, 77));
+        settle(a, 100);
+        CHECK(engi(a, "Cutoff") == 77, "editing the recalled favourite changes the cutoff");
+        tap(a, idx("init_patch"), 200);
+        CHECK(engi(a, "Cutoff") == 21, "RELOAD restores the saved favourite's cutoff");
+        tap(a, SAVE, 100);
+        key(a, idx("kb_z"));
+        key(a, idx("kb_save"));
+        settle(a, 120);
+        CHECK(engi(a, "fav_count") == 1 && progName(a, 0) == "1 " + eng(a, "fav_name:0") &&
+              progName(a, 0) != "1 My Pad", "saving the same sound renames its slot immediately");
         tap(a, DEL);
         CHECK(engi(a, "fav_count") == 0 && progName(a, 0) == "1 --", "-FAV: program 1 = \"%s\"", progName(a, 0).c_str());
     }
@@ -472,6 +561,9 @@ int main(int argc, char** argv)
     CHECK(g_rms > 1e-3, "D plays at 48 kHz (rms %.4f; %s; %s)", g_rms, eng(d, "loading_status").c_str(), eng(d, "preset_name").c_str());
     run(d, 50, {{0x80, 60, 0}});
     close(d);
+
+    bounceTest(44100, 4);
+    bounceTest(48000, 0);
 
     if (g_fail) { std::printf("FAILED: %d checks\n", g_fail); return 1; }
     std::printf("OK\n");

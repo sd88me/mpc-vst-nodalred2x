@@ -14,6 +14,10 @@ namespace n2x
 	static constexpr uint32_t g_mcuMasterTuneOffset = 0x19F0;
 	static constexpr uint32_t g_mcuDspTuneValueOffset = 0x1A58;
 
+	// Arp Hold flag of slot A, nonzero while held, then one per slot (found by comparing RAM with Arp Hold on and off)
+	static constexpr uint32_t g_mcuArpHoldOffset = 0x348F;
+	static constexpr uint32_t g_mcuSlotStride = 0x306;
+
 	static constexpr uint8_t g_singleDefault[] =
 	{
 		72,		// O2Pitch
@@ -260,6 +264,11 @@ namespace n2x
 			m_multi.fill(0);
 			std::copy(sysex.begin(), sysex.end(), m_multi.begin());
 
+			// A multi dump carries the four singles. Take them over, getState() builds the multi from the singles and
+			// would otherwise save the ones from before, until the firmware sends its edit buffers after audio ran
+			for(uint8_t i=0; i<static_cast<uint8_t>(m_singles.size()); ++i)
+				extractSingleFromMulti(m_singles[i], m_multi, i);
+
 			if (m_midiTranslator)
 			{
 				// As we need support for individual midi channels for the editor to adjus each part separately but
@@ -337,6 +346,11 @@ namespace n2x
 			e.source = _ev.source;
 			e.offset = _ev.offset;
 			changeSingleParameter(part, e);
+
+			// the firmware gets the CC itself, not this sysex around it. It read the CC in the sysex only because a
+			// status byte ends a sysex (EMU-102)
+			send(e);
+			return true;
 		}
 		else if (bank == SysexByte::EmuSetMasterTune)
 		{
@@ -347,6 +361,18 @@ namespace n2x
 				applyMasterTuneToMCU(masterTune);
 				return true;
 			}
+		}
+		else if (bank == SysexByte::EmuPanic)
+		{
+			if(m_hardware)
+				m_hardware->pressShiftCombination(ButtonType::FilterDist);
+			return true;
+		}
+		else if (bank == SysexByte::EmuArpHold)
+		{
+			if(m_hardware)
+				m_hardware->pressShiftCombination(ButtonType::Arp);
+			return true;
 		}
 
 		return false;
@@ -569,6 +595,29 @@ namespace n2x
 		return _dump.size() == g_multiDumpSize || _dump.size() == g_multiDumpWithNameSize;
 	}
 
+	synthLib::ReplyMatcher State::createReplyMatcher(const synthLib::SysexBuffer& _request)
+	{
+		// f0 33 <device> 04 <bank> <program> f7
+		if (_request.size() != SysexIndex::IdxMsgSpec + 2 || _request[SysexIndex::IdxClavia] != SysexByte::IdClavia || _request[SysexIndex::IdxN2x] != SysexByte::IdN2X)
+			return {};
+
+		const auto bank = _request[SysexIndex::IdxMsgType];
+		if (bank < SysexByte::SingleRequestBankEditBuffer || bank > SysexByte::SingleRequestBankD)
+			return {};
+
+		const auto dumpBank = static_cast<uint8_t>(SysexByte::SingleDumpBankEditBuffer + bank - SysexByte::SingleRequestBankEditBuffer);
+		const auto program = _request[SysexIndex::IdxMsgSpec];
+
+		return [dumpBank, program](const synthLib::SMidiEvent& _ev)
+		{
+			const auto& s = _ev.sysex;
+
+			if (!isSingleDump(s) || s[SysexIndex::IdxMsgType] != dumpBank || s[SysexIndex::IdxMsgSpec] != program)
+				return synthLib::ReplyMatch::None;
+			return synthLib::ReplyMatch::Complete;
+		};
+	}
+
 	std::string State::extractPatchName(const synthLib::SysexBuffer& _dump)
 	{
 		if (!isDumpWithPatchName(_dump))
@@ -670,6 +719,31 @@ namespace n2x
 		_buffer[SysexIndex::IdxMsgSpec] = _msgSpec;
 
 		_buffer.back() = 0xf7;
+	}
+
+	uint8_t State::getArpHoldMask() const
+	{
+		if(!m_hardware)
+			return 0;
+
+		auto& uc = m_hardware->getUC();
+		const auto a4 = uc.getAReg(4);
+
+		if(a4 == 0)
+			return 0;
+
+		uint8_t mask = 0;
+		for(uint32_t i=0; i<4; ++i)
+		{
+			if(uc.read8(a4 + g_mcuArpHoldOffset + i * g_mcuSlotStride))
+				mask |= static_cast<uint8_t>(1 << i);
+		}
+		return mask;
+	}
+
+	synthLib::SysexBuffer State::createArpHoldSysex(const uint8_t _mask)
+	{
+		return {0xf0, IdClavia, DefaultDeviceId, IdN2X, EmuArpHoldState, _mask, 0xf7};
 	}
 
 	void State::applyMasterTuneToMCU(const uint8_t _masterTune)
