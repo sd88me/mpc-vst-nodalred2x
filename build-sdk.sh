@@ -88,5 +88,7 @@ elif [ -d "vst/build/skin/sd88me - VST - NodalRed2x/Plugin Skins" ]; then
   echo "note: no skins/ yet, using the 1.x skin"; cp -r "vst/build/skin/sd88me - VST - NodalRed2x/Plugin Skins/." "$FOLDER/Plugin Skins/"
 else echo "no skin: run tools/make_tui.py or ./build.sh once" >&2; exit 1
 fi
+# Sounds mode tile + Track Edit icon (MPC Plugin SDK 1.2, docs/plugin-images.md): browser_images/ -> Plugin Skins/browser_images/
+if [ -d browser_images ]; then mkdir -p "$FOLDER/Plugin Skins/browser_images"; cp browser_images/*.png "$FOLDER/Plugin Skins/browser_images/"; fi
 python3 "$SDK/tools/validate.py" "$FOLDER" || true
 echo "built: $FOLDER"
