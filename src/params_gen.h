@@ -233,8 +233,11 @@ static const PSpec g_pspecs[] = {
     {"ModWheelDest_next", "Next Mod Wheel Dest", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
     {"Lfo2Dest_next", "Next LFO 2 / Arp", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
     {"lfo2_sync_next", "Next LFO 2 / Arp Sync", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
+    {"init_sound", "INIT", 0.0f, 1.0f, 0.0f, 513, nullptr, 0, -1, 0.0f},
+    {"pad_fav_bank", "Pad Favourites", 0.0f, 4.0f, 0.0f, 4608, nullptr, 0, -1, 0.0f},
 };
-static const int kNumParams = 207;
+static const int kNumParams = 209;
+static const int kPadFavBank = 208;
 static const int kNumEngineParams = 136;   // 0 .. this - 1 are the engine's keys
 static const int kUiParam = 136;            // ui_open: 0 closed, k + 1 = pick-list of g_popups[k]
 static const int kNumPopups = 13;

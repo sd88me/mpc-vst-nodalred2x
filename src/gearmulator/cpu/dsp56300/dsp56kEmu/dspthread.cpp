@@ -6,6 +6,7 @@
 
 #include "debuggerinterface.h"
 #include "dsp.h"
+#include "dsp56kBase/audioworkgroup.h"
 #include "dsp56kBase/threadtools.h"
 
 #if DSP56300_DEBUGGER
@@ -18,7 +19,7 @@ namespace dsp56k
 	{
 	}
 
-	DSPThread::DSPThread(DSP& _dsp, const char* _name/* = nullptr*/, std::shared_ptr<DebuggerInterface> _debugger/* = {}*/, ThreadPriority _initialPriority/* = ThreadPriority::Highest*/)
+	DSPThread::DSPThread(DSP& _dsp, const char* _name/* = nullptr*/, std::shared_ptr<DebuggerInterface> _debugger/* = {}*/, ThreadPriority _initialPriority/* = ThreadPriority::Highest*/, const Callback& _callback/* = {}*/)
 		: m_dsp(_dsp)
 		, m_name(_name ? _name : std::string())
 		, m_initialPriority(_initialPriority)
@@ -31,7 +32,7 @@ namespace dsp56k
 		if(m_debugger)
 			setDebugger(m_debugger.get());
 
-		setCallback(defaultCallback);
+		setCallback(_callback ? _callback : defaultCallback);
 
 #ifdef _WIN32
 		m_thread.reset(new std::thread([this]
@@ -128,6 +129,8 @@ namespace dsp56k
 		ThreadTools::setCurrentThreadPriority(m_initialPriority);
 		ThreadTools::setCurrentThreadName(m_name.empty() ? "DSP" : "DSP " + m_name);
 
+		AudioWorkgroup::Member workgroup(m_initialPriority == ThreadPriority::Highest);
+
 		uint64_t instructions = 0;
 		uint64_t cycles = 0;
 		uint64_t counter = 0;
@@ -147,6 +150,8 @@ namespace dsp56k
 #endif
 		while(m_runThread)
 		{
+			workgroup.update();
+
 			{
 				Guard g(m_mutex);
 

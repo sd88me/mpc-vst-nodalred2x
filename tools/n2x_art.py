@@ -6,7 +6,7 @@ lays the pages out from these; a restyle is this file only.
 
 Fonts: Titillium Web (SIL OFL 1.1, tools/fonts/) for everything baked; the MPC draws live text in Titillium Web too."""
 import math, os
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TIT = os.path.join(ROOT, "tools", "fonts", "TitilliumWeb-SemiBold.ttf")
@@ -191,6 +191,22 @@ def knob_strip(size=80, frames=101, bipolar=False):
     return strip
 
 
+def rotating_knob(size):
+    """Keep the original stationary knob face and draw the moving pointer on its own."""
+    src = Image.open(KNOB_SRC).convert("RGBA")
+    w = src.width
+    last = src.height // w - 1
+    frames = [src.crop((0, w * i, w, w * (i + 1))) for i in (0, last // 2, last)]
+    body = ImageChops.darker(ImageChops.darker(*frames[:2]), frames[2])
+    # The round end of the pointer covers the same few pixels in every frame.
+    c = w // 2
+    ImageDraw.Draw(body).ellipse((c - 5, c - 5, c + 5, c + 5), fill=body.getpixel((c, c + 7)))
+    pointer = Image.new("RGBA", (w * 4, w * 4))
+    ImageDraw.Draw(pointer).rounded_rectangle((2 * w - 18, 38, 2 * w + 18, 2 * w + 18), 18,
+                                             fill=(250, 250, 250, 255))
+    return tuple(im.resize((size, size), Image.LANCZOS) for im in (body, pointer))
+
+
 # ---- buttons and LEDs -------------------------------------------------------------------------------------------------------
 def led(d, cx, cy, r, on, S=1):
     d.ellipse((cx - r - S, cy - r - S, cx + r + S, cy + r + S), fill=(10, 14, 10, 255))
@@ -203,9 +219,11 @@ def led_option(w, h, text, on, size=15, ink=None):
     """one option of a choice, as on the Nord panel: a green LED (lit while it is the choice), the option's name beside it"""
     ink = ink or INK
     im, d, S = _ss(w, h)
-    led(d, 12 * S, h * S / 2, 6 * S, on, S)
-    f = fit(text, size * S, (w - 30) * S)
-    d.text((28 * S, h * S / 2), text, font=f, fill=ink + (255,), anchor="lm")
+    if on is not None:
+        led(d, 12 * S, h * S / 2, 6 * S, on, S)
+    if text:
+        f = fit(text, size * S, (w - 30) * S)
+        d.text((28 * S, h * S / 2), text, font=f, fill=ink + (255,), anchor="lm")
     return im.resize((w, h), Image.LANCZOS)
 
 

@@ -32,6 +32,9 @@ namespace dsp56k
 			IsLoopBodyBegin		= 0x04,
 			IsLoopForever		= 0x08,	// the DO that opened this loop was a DO FOREVER
 			BranchAtLoopEnd		= 0x10,	// the loop's last instruction is an unconditional branch
+			WritesLA			= 0x20,	// writes LA other than through DO or ENDDO, see Jit::checkLoopEnd
+			LoopEndMoved		= 0x40,	// a DO whose loop end in the registry was moved away from its operand by an LA write
+			WritesPMemAtLoopEnd	= 0x80,	// ends a loop with an instruction that writes P memory, see Jit::updateRunFunc
 		};
 
 		auto hasFlag(const Flags _flag) const
@@ -52,7 +55,6 @@ namespace dsp56k
 			pc = 0;
 			memSize = 0;
 			instructionCount = 0;
-			cycleCount = 0;
 			readRegs = RegisterMask::None;
 			writtenRegs = RegisterMask::None;
 			branchTarget = g_invalidAddress;
@@ -71,7 +73,6 @@ namespace dsp56k
 		TWord pc = 0;
 		TWord memSize = 0;
 		TWord instructionCount = 0;
-		TWord cycleCount = 0;
 		RegisterMask readRegs = RegisterMask::None;
 		RegisterMask writtenRegs = RegisterMask::None;
 		TWord branchTarget = g_invalidAddress;

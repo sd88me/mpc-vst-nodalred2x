@@ -205,3 +205,5 @@ ModEnvDest_next
 ModWheelDest_next
 Lfo2Dest_next
 lfo2_sync_next
+init_sound
+pad_fav_bank

@@ -1,6 +1,10 @@
 #include "unittests.h"
 #include "unittests_sa_bitfield.h"
 
+#include "externalbusdevice.h"
+#include "hdi08queue.h"
+#include "interrupts.h"
+
 
 namespace dsp56k
 {
@@ -118,6 +122,8 @@ namespace dsp56k
 		clr();
 		cmp();
 		cmpm();
+		cmpm_accumulator();
+		dmaAddressModes();
 		cmpu();
 		mpyri();
 		merge();
@@ -137,6 +143,9 @@ namespace dsp56k
 		insert();
 		saBitfield();
 		timerPrescaler();
+		timerRestartShortPeriod();
+		timerPwmCompare();
+		timerRestartPeriod();
 		jscc();
 		lra();
 		lsl();
@@ -221,8 +230,643 @@ namespace dsp56k
 		jsclr_jsset_ppqq();
 		brclr_brset_ppqq();
 
+		// peripherals
+		peripheralDeadline();
+		esaiClockAfterReset();
+		esaiClockCycleDeadline();
+		esaiEvenSlotInterrupts();
+		esaiReceiveLastSlotInterrupt();
+		esaiTimeSlotRegister();
+		undefinedOpcode();
+		undefinedParallelOpcode();
+		illegalKeepsRegisters();
+		esaiResetClearsStatus();
+		esaiControlRegisterReadBack();
+		dmaPendingRequestAtArm();
+		essiDmaPendingRequestAtArm();
+		hostQueueDataWaitsForHostFlags();
+		hostQueueHostCommands();
+		hostStatusRegisterReadOnly();
+		movepPeripheralEa();
+		shiTransmitEmptyAfterReset();
+		maskedInterruptKeepsPeripheralsRunning();
+		externalInterruptsWaitForRoom();
+		esaiClockBacklogWaitsForRequest();
+
+		// register access
+		writeRegAndJitMode();
+
+		// memory
+		memoryMirror();
+
 		// multi-instruction tests
 		multiInstructionTests();
+	}
+
+	void UnitTests::peripheralDeadline()
+	{
+		/*	A peripheral that asks to run again in N instructions must keep that point in time. The ESAI asks for its
+			next slot, and a caller in the middle of a slot used to carry the remaining delay over to its own
+			instruction count, which pushed the ESAI up to a full slot into the future. The DSP then read status
+			flags of a slot that was already over.
+		*/
+		const auto start = dsp.getInstructionCounter();
+
+		peripheralsX.resetDelayCycles(start, 72);
+		verify(peripheralsX.getTargetClock() == start + 72);
+
+		dsp.fastForward(50, 50);
+		peripheralsX.setDelayCycles(1000);
+		verify(peripheralsX.getTargetClock() == start + 72);
+
+		// a deadline that is closer than the one that is set wins
+		peripheralsX.setDelayCycles(5);
+		verify(peripheralsX.getTargetClock() == start + 55);
+
+		// and zero means right now
+		peripheralsX.setDelayCycles(0);
+		verify(peripheralsX.getTargetClock() == start + 50);
+	}
+
+	// resetHW starts the instruction and cycle counters over while the ESAI clock still holds the time of its last
+	// slot. It then served slots "due" since a point in time that was far in the future and never returned.
+	void UnitTests::esaiClockAfterReset()
+	{
+		dsp.fastForward(100000, 100000);
+		peripheralsX.exec();
+
+		dsp.resetHW();
+
+		// returns at all, and with the next slot one slot ahead of the new count
+		verify(peripheralsX.exec() < 100000);
+	}
+
+	/*	The DSP paces its peripherals by its instruction counter while a clock that counts cycles measures its slots
+		in cycles, so exec() has to convert the delay to its next slot. It assumed two cycles per instruction.
+		Regular code runs about three, so every deadline came out about half again as long as it should be, the DSP
+		overran it, and a clock that found itself a whole slot behind asked to be called again immediately and
+		caught up at the speed of the DSP rather than the speed of the serial clock.
+	*/
+	void UnitTests::esaiClockCycleDeadline()
+	{
+		auto& clock = peripheralsX.getEsaiClock();
+
+		const auto oldSource = clock.getClockSource();
+		const auto oldCycles = clock.getCyclesPerSample();
+
+		clock.setCyclesPerSample(72);
+		clock.setClockSource(EsxiClock::ClockSource::Cycles);
+
+		// let the clock measure its ratio over intervals that run three cycles per instruction
+		for(uint32_t i=0; i<4; ++i)
+		{
+			clock.restartClock();
+			dsp.fastForward(16, 48);
+			clock.exec();
+		}
+
+		// a third of the way into the slot, so 48 of its 72 cycles are left: 16 instructions at three cycles
+		// each. Assuming two says 24, and the DSP overruns the slot by a third of it before the clock is asked
+		// again. The clock counts cycles in this mode, so the cycles of fastForward are what moves it.
+		clock.restartClock();
+		dsp.fastForward(8, 24);
+		const auto delay = clock.exec();
+
+		verify(delay >= 12);
+		verify(delay <= 17);
+
+		/*	DSP::resetHW rewinds both counters. The measured ratio has to start over with them: its deltas
+			wrapped, the reciprocal collapsed to zero, and every delay came out as zero until the next window
+			replaced it - the clock asked to be called again on every single instruction meanwhile.
+		*/
+		dsp.resetHW();
+		clock.restartClock();
+		dsp.fastForward(8, 24);
+		const auto afterReset = clock.exec();
+
+		verify(afterReset >= 12);
+		verify(afterReset <= 17);
+
+		clock.setCyclesPerSample(oldCycles);
+		clock.setClockSource(oldSource);
+	}
+
+	/*	Reset clears TFS and TDE, and the transmitter sets them when its first slot starts (56362 UM 8.3.6.10, 8.3.6.12,
+		the 56300 simulator reads SAISR $000000 after reset and after TE0 is set). With TDE set from reset, a transmit
+		DMA channel that firmware armed before the first slot moved a word earlier than the chip does
+	*/
+	void UnitTests::esaiResetClearsStatus()
+	{
+		auto& esai = peripheralsX.getEsai();
+		auto& clock = peripheralsX.getEsaiClock();
+		const auto clockEnabled = clock.isEnabled();
+
+		dsp.resetHW();
+		clock.setEnabled(false);	// the test starts the first slot itself
+
+		verify(esai.readStatusRegister() == 0);
+
+		esai.writeTransmitClockControlRegister(1 << Esai::M_TDC0);		// two slots per frame
+		esai.writeTransmitControlRegister((1 << Esai::M_TMOD0) | (1 << Esai::M_TE0));
+		verify(esai.readStatusRegister() == 0);
+
+		esai.execTX();									// slot 0
+		verify(esai.getSR().test(Esai::M_TFS));
+		verify(esai.getSR().test(Esai::M_TDE));
+
+		esai.writeTransmitControlRegister(0);
+		clock.setEnabled(clockEnabled);
+	}
+
+	/*	SAICR is a read/write register (56362 UM 8.3.5). A read of it fell through to the plain peripheral memory, which
+		the write never reached, so it read as zero, and a bset or bclr on it wrote zero back to every other bit. Its
+		reserved bits 3-5 and 9-23 read as zero
+	*/
+	void UnitTests::esaiControlRegisterReadBack()
+	{
+		constexpr TWord syn = 1 << Esai::M_SYN;
+		constexpr TWord of1 = 1 << Esai::M_OF1;
+		constexpr TWord alc = 1 << Esai::M_ALC;
+		constexpr TWord reserved = (1 << 3) | (1 << 9);
+
+		auto test = [&](IPeripherals& _periph, const TWord _saicr, const char* _bsetAlc)
+		{
+			_periph.write(_saicr, syn | of1 | reserved);
+			verify(_periph.read(_saicr, Nop) == (syn | of1));
+
+			runTest([&]
+			{
+				emit(_bsetAlc);
+			}, [&]
+			{
+				verify(_periph.read(_saicr, Nop) == (syn | of1 | alc));
+			});
+
+			_periph.write(_saicr, 0);
+		};
+
+		test(peripheralsX, Esai::M_SAICR, "bset #$8,x:<<$ffffb4");		// ESAI
+		test(peripheralsY, Esai::M_SAICR_1, "bset #$8,y:<<$ffff94");	// ESAI_1 of a 56367
+	}
+
+	/*	Firmware tells the words of the two slots of a stereo frame apart by the even slot interrupts. At the start of an
+		even slot TDE and TEDE are both set, and with TEDIE the transmitter raises "transmit even data", which ranks above
+		"transmit data" (56362 UM 8.3.6.13 and table D-3). The receiver does the same with REDF and REDIE. Without it,
+		every slot went to the transmit data and receive data handlers.
+	*/
+	void UnitTests::esaiEvenSlotInterrupts()
+	{
+		auto& esai = peripheralsX.getEsai();
+		auto& clock = peripheralsX.getEsaiClock();
+		const auto clockEnabled = clock.isEnabled();
+
+		dsp.resetHW();
+		clock.setEnabled(false);	// switching the sections on must not synthesize a slot, the test clocks them itself
+
+		esai.writeTransmitClockControlRegister(1 << Esai::M_TDC0);		// two slots per frame
+		esai.writeReceiveClockControlRegister(1 << Esai::M_RDC0);
+		esai.writeTransmitControlRegister((1 << Esai::M_TIE) | (1 << Esai::M_TEDIE) | (1 << Esai::M_TMOD0) | (1 << Esai::M_TE0));
+		esai.writeReceiveControlRegister((1 << Esai::M_RIE) | (1 << Esai::M_REDIE) | (1 << Esai::M_RMOD0) | (1 << Esai::M_RE0));
+
+		auto sr = [&](const Esai::SrBits _bit) { return (esai.readStatusRegister() & (1 << _bit)) != 0; };
+
+		esai.writeTX(0, 0x111111);
+		esai.execTX();									// slot 0, even
+		verify(sr(Esai::M_TEDE) && !sr(Esai::M_TODE));
+		verify(dsp.hasPendingInterrupt(Vba_ESAI_Transmit_Even_Data));
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Transmit_Data));
+
+		esai.writeTX(0, 0x222222);						// what the handler does, it clears TDE and TEDE
+		verify(!sr(Esai::M_TDE) && !sr(Esai::M_TEDE));
+
+		esai.execTX();									// slot 1, odd
+		verify(sr(Esai::M_TODE) && !sr(Esai::M_TEDE));
+		verify(dsp.hasPendingInterrupt(Vba_ESAI_Transmit_Data));
+
+		esai.writeEmptyAudioIn(2);
+		esai.execRX();									// slot 0, even
+		verify(sr(Esai::M_REDF) && !sr(Esai::M_RODF));
+		verify(dsp.hasPendingInterrupt(Vba_ESAI_Receive_Even_Data));
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Receive_Data));
+
+		esai.readRX(0);									// what the handler does, it clears RDF and REDF
+		verify(!sr(Esai::M_RDF) && !sr(Esai::M_REDF));
+
+		esai.execRX();									// slot 1, odd
+		verify(sr(Esai::M_RODF) && !sr(Esai::M_REDF));
+		verify(dsp.hasPendingInterrupt(Vba_ESAI_Receive_Data));
+
+		esai.writeTransmitControlRegister(0);
+		esai.writeReceiveControlRegister(0);
+		clock.setEnabled(clockEnabled);
+
+		// Serve the four interrupts, so that no later test takes them. Their vectors hold nops, which a fast interrupt
+		// runs and returns from
+		for(TWord v = Vba_ESAI_Receive_Data; v <= Vba_ESAI_Transmit_Last_Slot + 1; ++v)
+			emitToMemory(0, 0, v);
+		for(TWord i=0; i<8; ++i)
+			emitToMemory("nop", 0xe80 + i);
+		emitToMemory(0x0c0e88, 0, 0xe88);	// jmp $e88, the JIT runs whole blocks, it has to end somewhere
+
+		const auto sr0 = dsp.getSR().var;
+		dsp.setSR(sr0 & ~0x300);			// I1:I0 = 0, so that they are taken
+
+		// the JIT runs the nops as one block, so each run takes one interrupt on its way
+		for(int i=0; i<8 && dsp.hasPendingInterrupts(); ++i)
+		{
+			dsp.setPC(0xe80);
+			execUntil(0xe88);
+		}
+
+		dsp.setSR(sr0);
+
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Transmit_Even_Data));
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Transmit_Data));
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Receive_Even_Data));
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Receive_Data));
+	}
+
+	/*	TSR is a null data register (56362 UM 8.3.11, 8.3.6.12): writing it clears TDE like writing all enabled transmit
+		registers, without an underrun in the slot it stands for, and TDE comes back at that slot. Firmware counts slots
+		with it before it enables a transmit DMA. Writes to it were ignored, such a loop ran through at once and the DMA
+		started a slot early
+	*/
+	void UnitTests::esaiTimeSlotRegister()
+	{
+		auto& esai = peripheralsX.getEsai();
+		auto& clock = peripheralsX.getEsaiClock();
+		const auto clockEnabled = clock.isEnabled();
+
+		dsp.resetHW();
+		clock.setEnabled(false);	// the test clocks the transmitter itself
+
+		esai.writeTransmitClockControlRegister(1 << Esai::M_TDC0);		// two slots per frame
+		esai.writeTransmitControlRegister((1 << Esai::M_TMOD0) | (1 << Esai::M_TE0));
+
+		auto sr = [&](const Esai::SrBits _bit) { return (esai.readStatusRegister() & (1 << _bit)) != 0; };
+
+		esai.writeTX(0, 0x123456);
+		esai.execTX();									// slot 0 sends TX0, TDE asks for the next one
+		verify(sr(Esai::M_TDE) && !sr(Esai::M_TUE));
+
+		peripheralsX.write(Esai::M_TSR, 0);				// through the peripheral address, as firmware does
+		verify(!sr(Esai::M_TDE) && !sr(Esai::M_TEDE) && !sr(Esai::M_TODE));
+
+		esai.execTX();									// slot 1 is not driven, but it is no underrun either
+		verify(sr(Esai::M_TDE) && !sr(Esai::M_TUE));
+
+		esai.writeTransmitControlRegister(0);
+		clock.setEnabled(clockEnabled);
+	}
+
+	/*	An undefined opcode runs as ILLEGAL, which carries on with the next instruction here, see DSP::op_Trap. The JIT
+		compiled $000040, which firmware runs, as an empty block that it entered until the stack overflowed
+	*/
+	void UnitTests::undefinedOpcode()
+	{
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(1)));
+		emitToMemory(0x000040, 0, 0xec0);
+		emitToMemory("inc a", 0xec1);
+		emitToMemory(0x0c0ec2, 0, 0xec2);	// jmp $ec2
+
+		dsp.setPC(0xec0);
+		execUntil(0xec2);
+
+		verify(dsp.aluA().var == 2);
+	}
+
+	/*	A parallel word whose move field matches no move runs as ILLEGAL and its ALU operation does not run. The JIT took
+		$083100 for a word of length 0 and decoded it forever, and dereferenced a nullptr for $083110. An ALU byte that
+		matches no operation does nothing and the move runs alone. All three as the reference simulator runs them
+	*/
+	void UnitTests::undefinedParallelOpcode()
+	{
+		auto run = [&](const TWord _op)
+		{
+			emitToMemory(_op, 0, 0xec0);
+			emitToMemory("inc a", 0xec1);
+			emitToMemory(0x0c0ec2, 0, 0xec2);	// jmp $ec2
+
+			dsp.setPC(0xec0);
+			execUntil(0xec2);
+		};
+
+		// no move: ILLEGAL, the ADD B,A of $083110 does not run either
+		for(const TWord op : {0x083100, 0x083110})
+		{
+			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(1)));
+			dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(0x10)));
+			run(op);
+			verify(dsp.aluA().var == 2);
+		}
+
+		// no ALU operation: $080004 runs the move of $080000, move a,x:(r0)-n0 x0,a
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(1)));
+		dsp.regs().x.var = 0x123456;
+		dsp.regs().r[0].var = 0x100;
+		dsp.regs().n[0].var = 1;
+		dsp.regs().m[0].var = 0xffffff;
+		run(0x080004);
+		verify(dsp.aluA().var == 0x123456000001);
+		verify(dsp.regs().r[0].var == 0xff);
+	}
+
+	/*	ILLEGAL stores the registers for a debugger in the middle of a block, which goes on with them. It shifted X1 into
+		the upper half of its host register, which the block read afterwards. A register written and spilled before it
+		kept what its XMM held before the spill: the block end removed the spill and stored the register from where it
+		was spilled, earlier than the store of ILLEGAL
+	*/
+	void UnitTests::illegalKeepsRegisters()
+	{
+		dsp.regs().x.var = 0;
+		dsp.regs().y.var = 0;
+
+		TWord pc = 0xec0;
+		pc = emitToMemory("move #>$123456,x1", pc);
+		pc = emitToMemory("move #>$654321,y0", pc);
+		pc = emitToMemory(0x000005, 0, pc);		// illegal
+		pc = emitToMemory("move x1,a", pc);
+		pc = emitToMemory("move y0,b", pc);
+		emitToMemory(0x0c0000 | pc, 0, pc);		// jmp *
+
+		dsp.setPC(0xec0);
+		execUntil(pc);
+
+		verify(dsp.aluA().var == 0x00123456000000);
+		verify(dsp.aluB().var == 0x00654321000000);
+		verify(dsp.regs().x.var == 0x123456000000);
+		verify(dsp.regs().y.var == 0x000000654321);
+
+		// more registers than the pool keeps in GPs
+		pc = 0xec0;
+		for(TWord i = 0; i < 8; ++i)
+		{
+			char text[32];
+			snprintf(text, sizeof(text), "move #>$%x,r%u", 0x100 + i, i);
+			pc = emitToMemory(text, pc);
+			snprintf(text, sizeof(text), "move #>$%x,n%u", 0x200 + i, i);
+			pc = emitToMemory(text, pc);
+		}
+		pc = emitToMemory(0x000005, 0, pc);		// illegal
+		emitToMemory(0x0c0000 | pc, 0, pc);		// jmp *
+
+		dsp.setPC(0xec0);
+		execUntil(pc);
+
+		for(TWord i = 0; i < 8; ++i)
+		{
+			verify(dsp.regs().r[i].var == 0x100 + i);
+			verify(dsp.regs().n[i].var == 0x200 + i);
+		}
+	}
+
+	/*	RLIE raises "receive last slot" once the last slot of a frame ended, whatever the slot masks say, in network mode
+		only and not on demand (56362 UM, RCR bit 23). It was never raised, and firmware that runs its per-sample
+		processing from it never ran it.
+	*/
+	void UnitTests::esaiReceiveLastSlotInterrupt()
+	{
+		auto& esai = peripheralsX.getEsai();
+		auto& clock = peripheralsX.getEsaiClock();
+		const auto clockEnabled = clock.isEnabled();
+
+		dsp.resetHW();
+		clock.setEnabled(false);	// the test clocks the receiver itself
+
+		esai.writeReceiveClockControlRegister(1 << Esai::M_RDC0);		// two slots per frame
+		esai.writeEmptyAudioIn(4);
+
+		esai.writeReceiveControlRegister((1 << Esai::M_RLIE) | (1 << Esai::M_RE0));		// normal mode
+		esai.execRX();
+		esai.execRX();
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Receive_Last_Slot));
+
+		esai.writeReceiveControlRegister(0);
+		esai.writeReceiveClockControlRegister(0);										// on demand: network mode, RDC = 0
+		esai.writeReceiveControlRegister((1 << Esai::M_RLIE) | (1 << Esai::M_RMOD0) | (1 << Esai::M_RE0));
+		esai.execRX();
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Receive_Last_Slot));
+		esai.writeReceiveClockControlRegister(1 << Esai::M_RDC0);
+
+		esai.writeReceiveControlRegister(0);
+		esai.writeReceiveControlRegister((1 << Esai::M_RLIE) | (1 << Esai::M_RMOD0) | (1 << Esai::M_RE0));	// network mode
+		esai.execRX();									// slot 0
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Receive_Last_Slot));
+		esai.execRX();									// slot 1, the last one
+		verify(dsp.hasPendingInterrupt(Vba_ESAI_Receive_Last_Slot));
+
+		esai.writeReceiveControlRegister(0);
+		clock.setEnabled(clockEnabled);
+
+		// serve it, so that no later test takes it, see esaiEvenSlotInterrupts
+		emitToMemory(0, 0, Vba_ESAI_Receive_Last_Slot);
+		emitToMemory(0, 0, Vba_ESAI_Receive_Last_Slot + 1);
+		for(TWord i=0; i<8; ++i)
+			emitToMemory("nop", 0xe80 + i);
+		emitToMemory(0x0c0e88, 0, 0xe88);
+
+		const auto sr0 = dsp.getSR().var;
+		dsp.setSR(sr0 & ~0x300);
+
+		for(int i=0; i<8 && dsp.hasPendingInterrupts(); ++i)
+		{
+			dsp.setPC(0xe80);
+			execUntil(0xe88);
+		}
+
+		dsp.setSR(sr0);
+
+		verify(!dsp.hasPendingInterrupt(Vba_ESAI_Receive_Last_Slot));
+	}
+
+	/*	After a reset HTX is empty, HTDE is set (56362 UM 7.4.6.13), and with HTIE and HTDE set the SHI requests the
+		transmit data interrupt (7.4.6.10), also when HTIE is set after HTX became empty. So the program's handler fills
+		HTX before the peer's first transfer. With HTDE clear after a reset, that transfer took HTX's reset value, zero,
+		for a word the program had sent, and the handler ran only after it.
+	*/
+	void UnitTests::shiTransmitEmptyAfterReset()
+	{
+		auto& shi = peripheralsX.getSHI();
+
+		dsp.resetHW();
+
+		verify(shi.read(SHI::HCSR) & (1 << SHI::HCSR_HTDE));
+		verify(!dsp.hasPendingInterrupt(Vba_SHI_Transmit_Data));
+
+		shi.write(SHI::HCSR, (1 << SHI::HCSR_HEN) | (1 << SHI::HCSR_HTIE));
+		verify(dsp.hasPendingInterrupt(Vba_SHI_Transmit_Data));
+
+		shi.write(SHI::HTX, 0xff0000);					// what the handler does, it clears HTDE
+		verify(!(shi.read(SHI::HCSR) & (1 << SHI::HCSR_HTDE)));
+		verify(shi.exchange(0) == 0xff0000);
+		verify(!(shi.read(SHI::HCSR) & (1 << SHI::HCSR_HTUE)));
+
+		shi.write(SHI::HCSR, 0);
+
+		// Serve the interrupt, so that no later test takes it. Its vector holds nops, which a fast interrupt runs and
+		// returns from
+		emitToMemory(0, 0, Vba_SHI_Transmit_Data);
+		for(TWord i=0; i<8; ++i)
+			emitToMemory("nop", 0xe80 + i);
+		emitToMemory(0x0c0e88, 0, 0xe88);	// jmp $e88, the JIT runs whole blocks, it has to end somewhere
+
+		const auto sr0 = dsp.getSR().var;
+		dsp.setSR(sr0 & ~0x300);			// I1:I0 = 0, so that it is taken
+
+		for(int i=0; i<8 && dsp.hasPendingInterrupts(); ++i)
+		{
+			dsp.setPC(0xe80);
+			execUntil(0xe88);
+		}
+
+		dsp.setSR(sr0);
+
+		verify(!dsp.hasPendingInterrupt(Vba_SHI_Transmit_Data));
+	}
+
+	/*	A host that changes a host flag waits for the DSP to answer the change before it sends the data behind it. The
+		queue does not wait, so it holds such a word back until the DSP has read the flag. Delivered earlier, the word
+		can reach the DSP while it is still reacting to the flag, for example while a DMA channel that it is about to
+		disarm is still armed and takes the word as data.
+	*/
+	void UnitTests::hostQueueDataWaitsForHostFlags()
+	{
+		auto& hdi08 = peripheralsX.getHDI08();
+
+		HDI08Queue queue;
+		queue.addHDI08(hdi08);
+
+		// an address announced by an HF0 pulse, and the address word
+		queue.writeHostFlags(1, 0);
+		queue.writeHostFlags(0, 0);
+		const TWord address = 0x000123;
+		queue.writeRX(&address, 1);
+
+		verify(!hdi08.hasRXData());
+
+		// the DSP reads HF0 = 1, the change to 0 is passed on, the word stays in the queue
+		verify(bittest(hdi08.readStatusRegister(), HDI08::HSR_HF0));
+		queue.exec();
+		verify(hdi08.hasPendingHostFlags01());
+		verify(!hdi08.hasRXData());
+
+		// the DSP reads HF0 = 0, now the word follows
+		verify(!bittest(hdi08.readStatusRegister(), HDI08::HSR_HF0));
+		queue.exec();
+		verify(hdi08.hasRXData());
+
+		hdi08.clearRX();
+		hdi08.reset();
+	}
+
+	/*	Host commands go through the queue in order with the words around them: the host does not wait for the DSP to
+		take one, and each vector reads the word written before it from the receive FIFO. A command waits for HCIE
+	*/
+	void UnitTests::hostQueueHostCommands()
+	{
+		auto& hdi08 = peripheralsX.getHDI08();
+
+		HDI08Queue queue;
+		queue.addHDI08(hdi08);
+
+		// the vector moves the word the host sent to x:(r1)+
+		constexpr TWord vector = 0x80;
+		emitToMemory("movep x:<<$ffffc6,x:(r1)+", vector);
+		emitToMemory("nop", vector + 1);
+
+		constexpr TWord loop = 0x100;
+		emitToMemory("nop", loop);
+		emitToMemory(0x0af080, loop, loop + 1);			// jmp >loop
+		dsp.setPC(loop);
+
+		dsp.regs().r[1].var = 0x10;
+		dsp.regs().m[1].var = 0xffffff;
+		dsp.memory().set(MemArea_X, 0x10, 0);
+		dsp.memory().set(MemArea_X, 0x11, 0);
+
+		const TWord words[2] = {0x111111, 0x222222};
+
+		// without HCIE the command waits in the queue, the word goes on
+		hdi08.writeControlRegister(0);
+		queue.writeRX(&words[0], 1);
+		queue.writeHostCommand(vector);
+		verify(hdi08.hasRXData());
+		verify(!dsp.hasPendingExternalInterrupts());
+
+		hdi08.writeControlRegister(1 << HDI08::HCR_HCIE);
+		queue.exec();
+		verify(dsp.hasPendingExternalInterrupts());
+
+		// the next one goes in before the DSP took the first one
+		queue.writeRX(&words[1], 1);
+		queue.writeHostCommand(vector);
+
+		const auto sr0 = dsp.getSR().var;
+		dsp.setSR(sr0 & ~0x300);			// I1:I0 = 0, so that they are taken
+		peripheralsX.resetDelayCycles(dsp.getInstructionCounter(), 0);
+		for(int i=0; i<16 && dsp.hasPendingInterrupts(); ++i)
+			execStep();
+		dsp.setSR(sr0);
+
+		verify(dsp.memory().get(MemArea_X, 0x10) == words[0]);
+		verify(dsp.memory().get(MemArea_X, 0x11) == words[1]);
+		verify(!hdi08.hasRXData());
+
+		hdi08.writeControlRegister(0);
+		hdi08.reset();
+	}
+
+	/*	HSR is read-only for the DSP. A BCLR or BSET on it wrote back what it had read and could clear a host flag the host
+		had set, or set one it had cleared (helica1, dsp56300 PR #15)
+	*/
+	void UnitTests::hostStatusRegisterReadOnly()
+	{
+		auto& hdi08 = peripheralsX.getHDI08();
+
+		hdi08.setHostFlags(1, 0);
+
+		runTest([&]()
+		{
+			emit("bclr #3,x:<<$ffffc3");		// HF0
+			emit("bset #4,x:<<$ffffc3");		// HF1
+		}, [&]()
+		{
+			verify(bittest(hdi08.readStatusRegister(), HDI08::HSR_HF0));
+			verify(!bittest(hdi08.readStatusRegister(), HDI08::HSR_HF1));
+		});
+
+		hdi08.reset();
+	}
+
+	/*	MOVEP between a peripheral and an ea that addresses a peripheral as well. The interpreter used memory for the ea
+		side, so movep x:<<M_HORX,x:(r0) with r0 at DOR0 never reached the DMA register (helica1, dsp56300 PR #15)
+	*/
+	void UnitTests::movepPeripheralEa()
+	{
+		dsp.regs().m[0].var = 0xffffff;
+		dsp.regs().r[0].var = XIO_DOR0;
+
+		runTest([&]()
+		{
+			dsp.getPeriph(0)->write(g_testPeriphAddr, 0x123456);
+			dsp.getPeriph(0)->write(XIO_DOR0, 0);
+			emit(("movep x:<<" + testPeriphAddrStr() + ",x:(r0)").c_str());
+		}, [&]()
+		{
+			verify(dsp.getPeriph(0)->read(XIO_DOR0, Nop) == 0x123456);
+		});
+
+		runTest([&]()
+		{
+			dsp.getPeriph(0)->write(XIO_DOR0, 0x654321);
+			dsp.getPeriph(0)->write(g_testPeriphAddr, 0);
+			emit(("movep x:(r0),x:<<" + testPeriphAddrStr()).c_str());
+		}, [&]()
+		{
+			verify(dsp.getPeriph(0)->read(g_testPeriphAddr, Nop) == 0x654321);
+		});
+
+		dsp.getPeriph(0)->write(XIO_DOR0, 0);
 	}
 
 	void UnitTests::conditionCodes()
@@ -414,6 +1058,49 @@ namespace dsp56k
 		}, [&]()
 		{
 			verify(dsp.regs().r[0] == 0x0ba601);
+		});
+
+		runTest([&]()
+		{
+			// a buffer at address zero, stepping below it
+			dsp.set_m(0, 0x0000ff);
+			dsp.regs().r[0].var = 0x000000;
+			dsp.set_m(1, 0x0000ff);
+			dsp.regs().r[1].var = 0x000010;
+			dsp.regs().n[1].var = 0x000020;
+
+			emit("move (r0)-");
+			emit("move (r1)-n1");
+		}, [&]()
+		{
+			verify(dsp.regs().r[0] == 0x0000ff);
+			verify(dsp.regs().r[1] == 0x0000f0);
+		});
+
+		runTest([&]()
+		{
+			// a buffer at address zero: pre-decrement, -n and a negative +n below it
+			dsp.set_m(2, 0x00003f);
+			dsp.regs().r[2].var = 0x000000;
+			dsp.set_m(3, 0x00003f);
+			dsp.regs().r[3].var = 0x000000;
+			dsp.regs().n[3].var = 0x000001;
+			dsp.set_m(4, 0x00003f);
+			dsp.regs().r[4].var = 0x000000;
+			dsp.set_m(5, 0x001fff);
+			dsp.regs().r[5].var = 0x000005;
+			dsp.regs().n[5].var = 0xfffff0;
+
+			emit("move x:-(r2),x0");
+			emit("move (r3)-n3");
+			emit("move (r4)-");
+			emit("move (r5)+n5");
+		}, [&]()
+		{
+			verify(dsp.regs().r[2] == 0x00003f);
+			verify(dsp.regs().r[3] == 0x00003f);
+			verify(dsp.regs().r[4] == 0x00003f);
+			verify(dsp.regs().r[5] == 0x001ff5);
 		});
 	}
 
@@ -1677,6 +2364,804 @@ namespace dsp56k
 		});
 	}
 
+	void UnitTests::cmpm_accumulator()
+	{
+		// Regression: the JIT took the magnitude of S1 in place. With S1 = the other accumulator that is its live
+		// register, so an instruction after CMPM in the same block read |S1| (seen in firmware oscillator code,
+		// `cmpm a,b` followed by `add x0,a`, which then never advanced its phase). CMPM must not change S1 or D
+		constexpr uint64_t negative = 0xff800000000000ULL;
+		constexpr uint64_t positive = 0x00200000000000ULL;
+
+		runTest([&]()
+		{
+			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(negative)));
+			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(positive)));
+			emit(0x20000f);	// cmpm a,b
+			emit(0x200009);	// tfr a,b
+		},
+		[&]()
+		{
+			verify(dsp.aluA().var == negative);
+			verify(dsp.aluB().var == negative);
+		});
+
+		runTest([&]()
+		{
+			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(positive)));
+			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(negative)));
+			emit(0x200007);	// cmpm b,a
+			emit(0x200001);	// tfr b,a
+		},
+		[&]()
+		{
+			verify(dsp.aluA().var == negative);
+			verify(dsp.aluB().var == negative);
+		});
+	}
+
+	void UnitTests::dmaAddressModes()
+	{
+		constexpr TWord deBlock = (1 << 23) | (3 << 19);	// DE, DTM = block, triggered by DE, DE cleared afterwards
+		constexpr TWord toY = 1 << 2;						// DDS = Y, DSS = X
+
+		// two-dimensional, DOR3 on both sides: 18 words, DOR3 = -17 takes the source back to where it started.
+		// The data moves as soon as DE is set, dmaDelayedBlockTransfer covers the completion
+		runTest([&]()
+		{
+			for(TWord i=0; i<20; ++i)
+			{
+				dsp.memory().set(MemArea_X, 0x100 + i, 0x100 + i);
+				dsp.memory().set(MemArea_Y, 0x200 + i, 0);
+			}
+
+			peripheralsX.write(XIO_DOR3, 0xffffef);
+			peripheralsX.write(XIO_DSR0, 0x100);
+			peripheralsX.write(XIO_DDR0, 0x200);
+			peripheralsX.write(XIO_DCO0, 0x11);
+			peripheralsX.write(XIO_DCR0, deBlock | (0x1b << 4) | toY);
+
+			emit("nop");
+		},
+		[&]()
+		{
+			for(TWord i=0; i<18; ++i)
+				verify(dsp.memory().get(MemArea_Y, 0x200 + i) == 0x100 + i);
+			verify(dsp.memory().get(MemArea_Y, 0x212) == 0);
+			verify(peripheralsX.read(XIO_DSR0, Nop) == 0x100);
+		});
+
+		// no update on either side: a single word from a fixed location to a fixed location
+		runTest([&]()
+		{
+			dsp.memory().set(MemArea_X, 0x120, 0x123456);
+			dsp.memory().set(MemArea_Y, 0x400, 0);
+			dsp.memory().set(MemArea_Y, 0x401, 0);
+
+			peripheralsX.write(XIO_DSR0, 0x120);
+			peripheralsX.write(XIO_DDR0, 0x400);
+			peripheralsX.write(XIO_DCO0, 0);
+			peripheralsX.write(XIO_DCR0, deBlock | (0x24 << 4) | toY);
+
+			emit("nop");
+		},
+		[&]()
+		{
+			verify(dsp.memory().get(MemArea_Y, 0x400) == 0x123456);
+			verify(dsp.memory().get(MemArea_Y, 0x401) == 0);
+		});
+	}
+
+	void UnitTests::dmaDelayedBlockTransfer()
+	{
+		// The data of a DE triggered block is there at once, the transfer completes after two instructions per word.
+		// Meanwhile another channel completes a transfer, which clears the active channel. The block has to complete
+		// anyway
+		constexpr TWord deBlock = (1 << 23) | (3 << 19);
+		constexpr TWord toY = 1 << 2;
+
+		auto& dma = peripheralsX.getDMA();
+
+		dsp.resetHW();
+
+		for(TWord i=0; i<20; ++i)
+		{
+			dsp.memory().set(MemArea_X, 0x140 + i, 0x140 + i);
+			dsp.memory().set(MemArea_Y, 0x500 + i, 0);
+		}
+
+		for(TWord i=0; i<64; ++i)
+			emitToMemory("nop", 0xe00 + i);
+		emitToMemory(0x0c0e40, 0, 0xe40);	// jmp $e40, the JIT runs whole blocks, it has to end somewhere
+
+		peripheralsX.write(XIO_DOR3, 0xffffef);
+		peripheralsX.write(XIO_DSR0, 0x140);
+		peripheralsX.write(XIO_DDR0, 0x500);
+		peripheralsX.write(XIO_DCO0, 0x11);
+		peripheralsX.write(XIO_DCR0, deBlock | (0x1b << 4) | toY);
+
+		for(TWord i=0; i<18; ++i)
+			verify(dsp.memory().get(MemArea_Y, 0x500 + i) == 0x140 + i);
+		verify(dsp.memory().get(MemArea_Y, 0x512) == 0);
+		verify(peripheralsX.read(XIO_DSR0, Nop) == 0x140);
+		verify((peripheralsX.read(XIO_DCR0, Nop) & (1 << 23)) != 0);
+
+		dma.clearActiveChannel();
+
+		dsp.setPC(0xe00);
+		execUntil(0xe40);
+		dma.exec();
+
+		verify((peripheralsX.read(XIO_DCR0, Nop) & (1 << 23)) == 0);
+	}
+
+	void UnitTests::dmaBlockTriggeredByRequest()
+	{
+		// A block transfer triggered by request moves nothing until the request comes, then the whole block. Firmware
+		// uses it with channels that wait for an edge on an IRQ pin, which the board drives from a host port pin, and
+		// with a channel that waits for "transfer done" of another
+		constexpr TWord blockRequest = 1 << 23;		// DE, DTM = block, triggered by request, DE cleared afterwards
+		constexpr TWord fromIrqD = 3 << 11;			// DRS = IRQD pin
+		constexpr TWord fromChannel0 = 4 << 11;		// DRS = transfer done from channel 0
+		constexpr TWord postInc = 0x2d << 4;		// DAM = post-increment on both sides
+		constexpr TWord toY = 1 << 2;				// DDS = Y, DSS = X
+
+		auto& dma = peripheralsX.getDMA();
+
+		dsp.resetHW();
+
+		for(TWord i=0; i<8; ++i)
+		{
+			dsp.memory().set(MemArea_X, 0x180 + i, 0x180 + i);
+			dsp.memory().set(MemArea_Y, 0x600 + i, 0);
+			dsp.memory().set(MemArea_Y, 0x610 + i, 0);
+		}
+
+		// channel 0 moves four words on IRQD, channel 1 the next two when channel 0 is done
+		peripheralsX.write(XIO_DSR0, 0x180);
+		peripheralsX.write(XIO_DDR0, 0x600);
+		peripheralsX.write(XIO_DCO0, 3);
+		peripheralsX.write(XIO_DCR0, blockRequest | fromIrqD | postInc | toY);
+
+		peripheralsX.write(XIO_DSR1, 0x184);
+		peripheralsX.write(XIO_DDR1, 0x604);
+		peripheralsX.write(XIO_DCO1, 1);
+		peripheralsX.write(XIO_DCR1, blockRequest | fromChannel0 | postInc | toY);
+
+		verify(dsp.memory().get(MemArea_Y, 0x600) == 0);
+
+		dma.trigger(DmaChannel::RequestSource::ExternalIRQD);
+
+		for(TWord i=0; i<6; ++i)
+			verify(dsp.memory().get(MemArea_Y, 0x600 + i) == 0x180 + i);
+		verify(dsp.memory().get(MemArea_Y, 0x606) == 0);
+		verify((peripheralsX.read(XIO_DCR0, Nop) & (1 << 23)) == 0);
+		verify((peripheralsX.read(XIO_DCR1, Nop) & (1 << 23)) == 0);
+
+		// DE is cleared, so the next request moves nothing
+		dsp.memory().set(MemArea_Y, 0x600, 0);
+		dma.trigger(DmaChannel::RequestSource::ExternalIRQD);
+		verify(dsp.memory().get(MemArea_Y, 0x600) == 0);
+
+		// two-dimensional source in counter mode B: DCOH = 1 and DCOL = 0 are two lines of one word, DOR0 apart
+		peripheralsX.write(XIO_DOR0, 5);
+		peripheralsX.write(XIO_DSR2, 0x180);
+		peripheralsX.write(XIO_DDR2, 0x610);
+		peripheralsX.write(XIO_DCO2, 0x1000);
+		peripheralsX.write(XIO_DCR2, blockRequest | fromIrqD | (0x28 << 4) | toY);
+
+		dma.trigger(DmaChannel::RequestSource::ExternalIRQD);
+
+		verify(dsp.memory().get(MemArea_Y, 0x610) == 0x180);
+		verify(dsp.memory().get(MemArea_Y, 0x611) == 0x185);
+		verify(dsp.memory().get(MemArea_Y, 0x612) == 0);
+	}
+
+	/*	A device on the external bus sees the DMA's writes into its range as it sees the core's. A board can wire
+		memory there that keeps fewer than 24 bits, and firmware moves data to it by DMA. Words outside the range go
+		to memory, and the DMA reads from memory
+	*/
+	void UnitTests::dmaExternalBusWrites()
+	{
+		constexpr TWord deBlock = (1 << 23) | (3 << 19);	// DE, DTM = block, triggered by DE, DE cleared afterwards
+		constexpr TWord blockRequest = 1 << 23;				// DE, DTM = block, triggered by request, DE cleared afterwards
+		constexpr TWord fromIrqD = 3 << 11;					// DRS = IRQD pin
+		constexpr TWord postInc = 0x2d << 4;				// DAM = post-increment on both sides
+		constexpr TWord fill = 0x2c << 4;					// DAM = destination +1, source fixed
+		constexpr TWord toY = 1 << 2;						// DDS = Y, DSS = X
+
+		struct Device final : IExternalBusDevice
+		{
+			TWord read(TWord) override { return 0; }
+			void write(const TWord _addr, const TWord _value) override { writes.emplace_back(_addr, _value); }
+
+			std::vector<std::pair<TWord, TWord>> writes;
+		};
+
+		Device device;
+
+		const auto oldConfig = dsp.getJit().getConfig();
+		auto config = oldConfig;
+		config.externalBusBegin = 0x702;
+		config.externalBusEnd = 0x706;
+		dsp.getJit().setConfig(config);
+		dsp.setExternalBusDevice(&device);
+
+		auto& dma = peripheralsX.getDMA();
+
+		dsp.resetHW();
+
+		for(TWord i=0; i<8; ++i)
+		{
+			dsp.memory().set(MemArea_X, 0x1c0 + i, 0x1c0 + i);
+			dsp.memory().set(MemArea_Y, 0x700 + i, 0);
+		}
+
+		// channel 1 fills four words across the end of the range as soon as DE is set, channel 0 copies four across its
+		// start on a request. Both would take a shortcut past memWrite into plain memory
+		peripheralsX.write(XIO_DSR1, 0x1c7);
+		peripheralsX.write(XIO_DDR1, 0x704);
+		peripheralsX.write(XIO_DCO1, 3);
+		peripheralsX.write(XIO_DCR1, deBlock | fill | toY);
+
+		peripheralsX.write(XIO_DSR0, 0x1c0);
+		peripheralsX.write(XIO_DDR0, 0x700);
+		peripheralsX.write(XIO_DCO0, 3);
+		peripheralsX.write(XIO_DCR0, blockRequest | fromIrqD | postInc | toY);
+
+		dma.trigger(DmaChannel::RequestSource::ExternalIRQD);
+
+		verify(dsp.memory().get(MemArea_Y, 0x700) == 0x1c0);
+		verify(dsp.memory().get(MemArea_Y, 0x701) == 0x1c1);
+		verify(dsp.memory().get(MemArea_Y, 0x706) == 0x1c7);
+		verify(dsp.memory().get(MemArea_Y, 0x707) == 0x1c7);
+
+		for(TWord i=0x702; i<0x706; ++i)
+			verify(dsp.memory().get(MemArea_Y, i) == 0);
+
+		const std::vector<std::pair<TWord, TWord>> expected{{0x704, 0x1c7}, {0x705, 0x1c7}, {0x702, 0x1c2}, {0x703, 0x1c3}};
+		verify(device.writes == expected);
+
+		dsp.setExternalBusDevice(nullptr);
+		dsp.getJit().setConfig(oldConfig);
+	}
+
+	/*	A DE triggered block completes after two instructions per word, and the word count depends on the counter mode.
+		DCO is the count minus one in counter mode A only. A two-dimensional address on either side selects counter mode
+		B, DCOH lines of DCOL words, each one less, and three-dimensional mode splits DCO into three counters. The delay
+		took the whole register as the count: $001000 in mode B is two words and completed after 8194 instructions
+	*/
+	void UnitTests::dmaBlockDelayFollowsCounterMode()
+	{
+		constexpr TWord de = 1 << 23;
+		constexpr TWord deBlock = de | (3 << 19);			// DE, DTM = block, triggered by DE, DE cleared afterwards
+		constexpr TWord toY = 1 << 2;						// DDS = Y, DSS = X
+
+		auto& dma = peripheralsX.getDMA();
+
+		dsp.resetHW();
+
+		constexpr TWord loop = 0xe40;
+		emitToMemory(0x0c0000 | loop, 0, loop);				// jmp loop, one instruction per step
+		dsp.setPC(loop);
+
+		// the instructions until channel 0 completes, at most _max
+		auto instructionsUntilDone = [&](const uint64_t _max)
+		{
+			const auto start = dsp.getInstructionCounter();
+			while((peripheralsX.read(XIO_DCR0, Nop) & de) && dsp.getInstructionCounter() - start < _max)
+			{
+				execStep();
+				dma.exec();
+			}
+			return dsp.getInstructionCounter() - start;
+		};
+
+		// counter mode B, two-dimensional with DOR3 on both sides: two lines of one word, 5 apart
+		for(TWord i=0; i<8; ++i)
+		{
+			dsp.memory().set(MemArea_X, 0x100 + i, 0x100 + i);
+			dsp.memory().set(MemArea_Y, 0x200 + i, 0);
+		}
+
+		peripheralsX.write(XIO_DOR3, 5);
+		peripheralsX.write(XIO_DSR0, 0x100);
+		peripheralsX.write(XIO_DDR0, 0x200);
+		peripheralsX.write(XIO_DCO0, 0x001000);
+		peripheralsX.write(XIO_DCR0, deBlock | (0x1b << 4) | toY);
+
+		verify(dsp.memory().get(MemArea_Y, 0x200) == 0x100);
+		verify(dsp.memory().get(MemArea_Y, 0x205) == 0x105);
+		for(TWord i=1; i<5; ++i)
+			verify(dsp.memory().get(MemArea_Y, 0x200 + i) == 0);
+
+		verify((peripheralsX.read(XIO_DCR0, Nop) & de) != 0);
+		auto n = instructionsUntilDone(64);
+		verify(n >= 4 && n < 16);
+
+		// counter mode A, post-increment on both sides: the same register is 4097 words
+		peripheralsX.write(XIO_DSR0, 0x1000);
+		peripheralsX.write(XIO_DDR0, 0x4000);
+		peripheralsX.write(XIO_DCO0, 0x001000);
+		peripheralsX.write(XIO_DCR0, deBlock | (0x2d << 4) | toY);
+
+		n = instructionsUntilDone(100);
+		verify((peripheralsX.read(XIO_DCR0, Nop) & de) != 0);
+		n += instructionsUntilDone(8300);
+		verify(n >= 8194 && n < 8194 + 16);
+
+		// three-dimensional destination in counter mode E, DCOH[23-18] DCOM[17-12] DCOL[11-0], source fixed: two lines of
+		// two words, DOR2 between the lines. DCOL took DCOM's bits with it and moved 4098 words per line
+		constexpr TWord d3d = 1 << 10;
+		constexpr TWord dest3dModeE = 0x26 << 4;			// DAM: the source does not update, the destination is 3D, mode E
+
+		for(TWord i=0; i<0x20; ++i)
+			dsp.memory().set(MemArea_Y, 0x300 + i, 0);
+		dsp.memory().set(MemArea_X, 0x120, 0xabcdef);
+
+		peripheralsX.write(XIO_DOR2, 0xf);
+		peripheralsX.write(XIO_DOR3, 0);
+		peripheralsX.write(XIO_DSR0, 0x120);
+		peripheralsX.write(XIO_DDR0, 0x300);
+		peripheralsX.write(XIO_DCO0, (1 << 12) | 1);
+		peripheralsX.write(XIO_DCR0, deBlock | d3d | dest3dModeE | toY);
+
+		n = instructionsUntilDone(64);
+		verify(n >= 8 && n < 32);
+
+		for(TWord i=0; i<0x20; ++i)
+		{
+			const auto written = i == 0 || i == 1 || i == 0x10 || i == 0x11;
+			verify(dsp.memory().get(MemArea_Y, 0x300 + i) == (written ? 0xabcdef : 0));
+		}
+
+		peripheralsX.write(XIO_DCR0, 0);
+	}
+
+	/*	A channel that is enabled while its request is raised. A DCR write that selects the request source and
+		enables the channel at once waits for the next request: firmware arms its ESAI receive channel that way while
+		RDF has been pending for many slots, and serving that request put its input a word ahead of the hardware. A
+		channel that had the source selected before, with DE clear, serves the raised request as soon as DE is set,
+		which is how firmware re-arms a channel. See checkTrigger in dma.cpp
+	*/
+	void UnitTests::dmaPendingRequestAtArm()
+	{
+		constexpr TWord de = 1 << 23;
+		constexpr TWord wordRequest = 5 << 19;				// DTM = word, triggered by request, DE stays set
+		constexpr TWord fromEsaiRx = 0xb << 11;				// DRS = ESAI receive data
+		constexpr TWord toYPostInc = (0x2c << 4) | (1 << 2);	// DAM = destination +1, source fixed, DDS = Y, DSS = X
+		constexpr TWord dcr = de | wordRequest | fromEsaiRx | toYPostInc;
+
+		auto& esai = peripheralsX.getEsai();
+		auto& clock = peripheralsX.getEsaiClock();
+		const auto clockEnabled = clock.isEnabled();
+
+		dsp.resetHW();
+		clock.setEnabled(false);	// the test clocks the receiver itself
+
+		esai.writeReceiveClockControlRegister(1 << Esai::M_RDC0);		// two slots per frame
+		esai.writeReceiveControlRegister((1 << Esai::M_RMOD0) | (1 << Esai::M_RE0));
+		esai.writeEmptyAudioIn(2);										// the input words are 0
+
+		for(TWord i=0; i<4; ++i)
+			dsp.memory().set(MemArea_Y, 0x700 + i, 0x7ad000 + i);
+
+		auto rdf = [&] { return esai.getSR().test(Esai::M_RDF); };
+		auto ddr = [&] { return peripheralsX.read(XIO_DDR4, Nop); };
+
+		peripheralsX.write(XIO_DCR4, 0);
+		peripheralsX.write(XIO_DSR4, Esai::M_RX0);
+		peripheralsX.write(XIO_DDR4, 0x700);
+		peripheralsX.write(XIO_DCO4, 0x3f);
+
+		esai.execRX();								// slot 0, RDF is raised
+		verify(rdf());
+
+		// enabled together with its request source: the raised request is not served
+		peripheralsX.write(XIO_DCR4, dcr);
+		verify(ddr() == 0x700);
+		verify(dsp.memory().get(MemArea_Y, 0x700) == 0x7ad000);
+		verify(rdf());
+
+		esai.execRX();								// slot 1, the next request
+		verify(ddr() == 0x701);
+		verify(dsp.memory().get(MemArea_Y, 0x700) == 0);
+		verify(dsp.memory().get(MemArea_Y, 0x701) == 0x7ad001);
+		verify(!rdf());
+
+		// disabled with the source kept, a word arrives, enabled again: the raised request is served right away
+		peripheralsX.write(XIO_DCR4, dcr & ~de);
+		esai.execRX();								// slot 0 of the next frame
+		verify(rdf());
+		verify(ddr() == 0x701);
+
+		peripheralsX.write(XIO_DCR4, dcr);
+		verify(ddr() == 0x702);
+		verify(dsp.memory().get(MemArea_Y, 0x701) == 0);
+		verify(dsp.memory().get(MemArea_Y, 0x702) == 0x7ad002);
+		verify(!rdf());
+
+		peripheralsX.write(XIO_DCR4, 0);
+		esai.writeReceiveControlRegister(0);
+		clock.setEnabled(clockEnabled);
+	}
+
+	/*	The rule of dmaPendingRequestAtArm on a 56303, whose DMA controller is the same part of the core. Its ESSI
+		starts with SSISR at zero: TDE and TFS are set when the first slot starts (56303 UM, SSISR reset values, the
+		56300 simulator reads $000000 after reset). Set from reset, a transmit channel armed before the first slot
+		served a request that the chip does not raise yet
+	*/
+	void UnitTests::essiDmaPendingRequestAtArm()
+	{
+		constexpr TWord de = 1 << 23;
+		constexpr TWord wordRequest = 5 << 19;				// DTM = word, triggered by request, DE stays set
+		constexpr TWord fromEssi0Rx = 0xa << 11;			// DRS = ESSI0 receive data
+		constexpr TWord toYPostInc = (0x2c << 4) | (1 << 2);	// DAM = destination +1, source fixed, DDS = Y, DSS = X
+		constexpr TWord dcr = de | wordRequest | fromEssi0Rx | toYPostInc;
+
+		Peripherals56303 periph;
+		PeripheralsNop periphNop;
+		Memory mem303(g_defaultMemoryValidator, 0x10000);
+		DSP dsp303(mem303, &periph, &periphNop);
+
+		auto& essi = periph.getEssi0();
+		verify(essi.readSR() == 0);
+
+		essi.writeCRA(1 << Essi::CRA_DC0);							// two slots per frame
+		essi.writeCRB((1 << Essi::CRB_MOD) | (1 << Essi::CRB_RE));	// network mode, receiver on
+		essi.writeEmptyAudioIn(2);									// the input words are 0
+
+		for(TWord i=0; i<4; ++i)
+			mem303.set(MemArea_Y, 0x700 + i, 0x7ad000 + i);
+
+		auto rdf = [&] { return (essi.readSR() & (1 << Essi::SSISR_RDF)) != 0; };
+		auto ddr = [&] { return periph.read(XIO_DDR1, Nop); };
+
+		periph.write(XIO_DSR1, Essi::ESSI0_RX);
+		periph.write(XIO_DDR1, 0x700);
+		periph.write(XIO_DCO1, 0x3f);
+
+		essi.execRX();								// slot 0, RDF is raised
+		verify(rdf());
+
+		// enabled together with its request source: the raised request is not served
+		periph.write(XIO_DCR1, dcr);
+		verify(ddr() == 0x700);
+		verify(mem303.get(MemArea_Y, 0x700) == 0x7ad000);
+		verify(rdf());
+
+		essi.execRX();								// slot 1, the next request
+		verify(ddr() == 0x701);
+		verify(mem303.get(MemArea_Y, 0x700) == 0);
+		verify(!rdf());
+
+		// disabled with the source kept, a word arrives, enabled again: the raised request is served right away
+		periph.write(XIO_DCR1, dcr & ~de);
+		essi.execRX();								// slot 0 of the next frame
+		verify(rdf());
+		verify(ddr() == 0x701);
+
+		periph.write(XIO_DCR1, dcr);
+		verify(ddr() == 0x702);
+		verify(mem303.get(MemArea_Y, 0x701) == 0);
+		verify(mem303.get(MemArea_Y, 0x702) == 0x7ad002);
+		verify(!rdf());
+	}
+
+	/*	A masked interrupt stays pending while the peripherals keep running. The core used to stop them until the mask
+		dropped, so firmware that masks interrupts and then waits for a peripheral flag hung. A source that raises its
+		request again while it waits has one pending flag on the chip, so it is serviced once
+	*/
+	void UnitTests::maskedInterruptKeepsPeripheralsRunning()
+	{
+		dsp.resetHW();									// I1:I0 = 3 after reset, peripheral interrupts are masked
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+
+		emitToMemory("inc a", Vba_Host_Receive_Data_Full);
+		emitToMemory("nop", Vba_Host_Receive_Data_Full + 1);
+		emitToMemory("nop", Vba_IRQA);
+		emitToMemory("nop", Vba_IRQA + 1);
+
+		constexpr TWord loop = 0x100;
+		emitToMemory("nop", loop);
+		emitToMemory(0x0af080, loop, loop + 1);			// jmp >loop
+		dsp.setPC(loop);
+
+		dsp.injectInterrupt(Vba_Host_Receive_Data_Full);
+		dsp.injectInterrupt(Vba_Host_Receive_Data_Full);	// raised again while it waits
+		verify(dsp.m_pendingInterrupts.size() == 1);
+
+		// external interrupts reach the queue when the peripherals run, so this one shows that they did
+		dsp.injectExternalInterrupt(Vba_IRQA);
+		peripheralsX.resetDelayCycles(dsp.getInstructionCounter(), 0);
+		execStep();
+		verify(dsp.hasPendingInterrupt(Vba_IRQA));
+		verify(dsp.aluA().var == 0);
+
+		// unmasked, both are serviced, the host receive interrupt once
+		dsp.sr_clear(static_cast<CCRMask>(SR_I0 | SR_I1));
+		for(int i=0; i<8 && dsp.hasPendingInterrupts(); ++i)
+			execStep();
+		verify(!dsp.hasPendingInterrupts());
+		verify(dsp.aluA().var == 1);
+
+		dsp.resetHW();
+	}
+
+	/*	A host that sends host commands faster than the DSP takes them keeps the external ring full. Only as many as
+		that ring holds are pending at a time, the rest wait there: the pending ring took them all, ran past its end
+		and overwrote its oldest requests, and the DSP ran host commands out of order with the words they read
+	*/
+	void UnitTests::externalInterruptsWaitForRoom()
+	{
+		dsp.resetHW();									// I1:I0 = 3 after reset, nothing is taken
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+
+		emitToMemory("inc a", Vba_IRQA);
+		emitToMemory("nop", Vba_IRQA + 1);
+
+		constexpr TWord loop = 0x100;
+		emitToMemory("nop", loop);
+		emitToMemory(0x0af080, loop, loop + 1);			// jmp >loop
+		dsp.setPC(loop);
+
+		// as a host queue sends them: whenever there is room, far more often than the pending ring has entries
+		uint32_t injected = 0;
+		for(int i = 0; i < 64; ++i)
+		{
+			while(!dsp.pendingExternalInterruptsFull())
+			{
+				dsp.injectExternalInterrupt(Vba_IRQA);
+				++injected;
+			}
+			dsp.processExternalInterrupts();
+			verify(dsp.m_pendingInterrupts.size() <= dsp.m_pendingExternalInterrupts.capacity());
+		}
+
+		// unmasked, each one is taken, once
+		dsp.sr_clear(static_cast<CCRMask>(SR_I0 | SR_I1));
+		for(int i = 0; i < 1000 && dsp.hasPendingInterrupts(); ++i)
+		{
+			peripheralsX.resetDelayCycles(dsp.getInstructionCounter(), 0);
+			execStep();
+		}
+		verify(!dsp.hasPendingInterrupts());
+		verify(dsp.aluA().var == static_cast<TReg56::MyType>(injected));
+
+		dsp.resetHW();
+	}
+
+	/*	A clock that is behind, because a long JIT block kept the peripherals from running, serves its slots back to back
+		where the chip has a slot period between two of them. The DSP masked interrupts right after the first one, the
+		second one raised its transmit request again while the first one still waited, and one pending flag per source
+		dropped it: one interrupt for two slots. The Virus B counts its slots by that interrupt and swapped its channels.
+		The second slot now waits until the DSP has taken the request of the first, for a slot period at most. After that
+		the DSP masks interrupts for longer than a slot, and the next request joins the one that waits, as on the chip.
+	*/
+	void UnitTests::esaiClockBacklogWaitsForRequest()
+	{
+		auto& esai = peripheralsX.getEsai();
+		auto& clock = peripheralsX.getEsaiClock();
+
+		const auto clockEnabled = clock.isEnabled();
+		const auto oldSource = clock.getClockSource();
+		const auto oldCycles = clock.getCyclesPerSample();
+
+		dsp.resetHW();									// I1:I0 = 3 after reset, peripheral interrupts are masked
+		verify(!dsp.hasPendingInterrupts());
+
+		emitToMemory("nop", Vba_ESAI_Transmit_Data);
+		emitToMemory("nop", Vba_ESAI_Transmit_Data + 1);
+
+		// the DSP takes the request as it does when the mask drops, without running the peripherals on the way
+		auto takeRequest = [&]
+		{
+			dsp.sr_clear(static_cast<CCRMask>(SR_I0 | SR_I1));
+			dsp.execInterrupts();
+			dsp.sr_set(static_cast<CCRMask>(SR_I0 | SR_I1));
+		};
+
+		clock.setEnabled(false);						// switching the transmitter on must not synthesize a slot
+		clock.setClockSource(EsxiClock::ClockSource::Instructions);
+		clock.setCyclesPerSample(100);
+
+		esai.writeTransmitClockControlRegister(0);		// one slot per frame, the frame counter counts the slots
+		esai.writeTransmitControlRegister((1 << Esai::M_TIE) | (1 << Esai::M_TMOD0) | (1 << Esai::M_TE0));
+
+		clock.setEnabled(true);							// starts the clock over at the current instruction count
+		dsp.fastForward(400, 400);						// four slots behind
+
+		const auto frame = esai.getTxFrameCounter();
+
+		clock.exec();
+		verify(esai.getTxFrameCounter() == frame + 1);
+		verify(dsp.hasPendingInterrupt(Vba_ESAI_Transmit_Data));
+
+		// the next slot of the backlog waits while that request waits for the mask
+		clock.exec();
+		verify(esai.getTxFrameCounter() == frame + 1);
+
+		// and follows once the DSP has taken it
+		takeRequest();
+		verify(dsp.m_pendingInterrupts.empty());
+		clock.exec();
+		verify(esai.getTxFrameCounter() == frame + 2);
+		verify(dsp.hasPendingInterrupt(Vba_ESAI_Transmit_Data));
+
+		// for a slot period at most
+		dsp.fastForward(99, 99);
+		clock.exec();
+		verify(esai.getTxFrameCounter() == frame + 2);
+
+		dsp.fastForward(1, 1);
+		clock.exec();
+		verify(esai.getTxFrameCounter() == frame + 3);
+		verify(dsp.m_pendingInterrupts.size() == 1);	// the request of that slot joined the one that waits
+
+		takeRequest();
+		verify(dsp.m_pendingInterrupts.empty());
+
+		esai.writeTransmitControlRegister(0);
+		clock.setCyclesPerSample(oldCycles);
+		clock.setClockSource(oldSource);
+		clock.setEnabled(clockEnabled);
+		dsp.resetHW();
+	}
+
+	/*	writeReg covers every register that readReg reports. The JIT compiles for the mode bits of the SR and the addressing
+		mode of each M register, so a write to them has to switch the JIT to code for the new mode
+	*/
+	void UnitTests::writeRegAndJitMode()
+	{
+		dsp.resetHW();
+
+		auto roundTrip = [&](const EReg _reg, const auto& _value)
+		{
+			verify(dsp.writeReg(_reg, _value));
+			auto res = _value;
+			res.var = 0;
+			verify(dsp.readReg(_reg, res));
+			verify(res.var == _value.var);
+		};
+
+		// LA before SP: with an empty stack there is no running loop whose end the JIT would move
+		roundTrip(Reg_LA, TReg24(0x000400));
+		roundTrip(Reg_LC, TReg24(0x000010));
+		roundTrip(Reg_SR, TReg24(0x0003c5));
+		roundTrip(Reg_OMR, TReg24(0x000001));
+		roundTrip(Reg_SP, TReg24(0x000003));
+		roundTrip(Reg_SSH, TReg24(0x123456));
+		roundTrip(Reg_SSL, TReg24(0x654321));
+		roundTrip(Reg_VBA, TReg24(0x000100));
+		roundTrip(Reg_SZ, TReg24(0x000020));
+		roundTrip(Reg_EP, TReg24(0x000123));
+		roundTrip(Reg_IPRP, TReg24(0x000003));
+		roundTrip(Reg_IPRC, TReg24(0x000004));
+		roundTrip(Reg_AAR1, TReg24(0x00023a));
+		roundTrip(Reg_DCR, TReg24(0xffb905));
+		roundTrip(Reg_BCR, TReg24(0x012421));
+		roundTrip(Reg_A2, TReg8(static_cast<TReg8::MyType>(0x12)));
+		roundTrip(Reg_B2, TReg8(static_cast<TReg8::MyType>(0xfe)));
+		TReg48 xy;
+		xy.var = 0x123456789abc;
+		roundTrip(Reg_X, xy);
+		xy.var = 0xcba987654321;
+		roundTrip(Reg_Y, xy);
+		roundTrip(Reg_SC, TReg5(static_cast<TReg5::MyType>(0x15)));
+
+		// the instruction counter is not a register that the DSP code can write
+		verify(!dsp.writeReg(Reg_ICTR, TReg24(0)));
+
+		dsp.resetHW();
+
+		// scaling mode on a move out of an accumulator
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0x00123456000000)));
+		emitToMemory("move a,x0", 0x100);
+		emitToMemory(0x0af080, 0x100, 0x101);			// jmp >$100
+		dsp.setPC(0x100);
+		execStep();
+		verify(dsp.x0().var == 0x123456);
+
+		TReg24 sr;
+		verify(dsp.readReg(Reg_SR, sr));
+		verify(dsp.writeReg(Reg_SR, TReg24(sr.var | SR_S0)));	// scale down
+		dsp.setPC(0x100);
+		execStep();
+		verify(dsp.x0().var == 0x091a2b);
+
+		dsp.resetHW();
+
+		// modulo 4 on r0 wraps from $203 to $200
+		emitToMemory("move (r0)+", 0x110);
+		emitToMemory(0x0af080, 0x110, 0x111);			// jmp >$110
+		dsp.regs().r[0].var = 0x203;
+		dsp.setPC(0x110);
+		execStep();
+		verify(dsp.regs().r[0].var == 0x204);
+
+		verify(dsp.writeReg(Reg_M0, TReg24(0x000003)));
+		dsp.regs().r[0].var = 0x203;
+		dsp.setPC(0x110);
+		execStep();
+		verify(dsp.regs().r[0].var == 0x200);
+
+		dsp.resetHW();
+	}
+
+	/*	A mirror shows external memory at a second range of addresses, like a chip select window over memory that
+		decodes fewer address lines than the DSP drives. A word is the same in P, X and Y through both ranges, and a P
+		write through one range drops the code that the JIT compiled or the interpreter decoded at the other
+	*/
+	void UnitTests::memoryMirror()
+	{
+		constexpr TWord external = 0x10000;
+		constexpr TWord mirror = 0x1000;		// $1000-$ffff shows the external words at $11000-$1ffff
+
+		PeripheralsNop periphX;
+		PeripheralsNop periphY;
+		Memory memM(g_defaultMemoryValidator, 0x20000, 0x20000, external, nullptr, {{mirror, external - mirror, external + mirror}});
+		DSP dspM(memM, &periphX, &periphY);
+
+		// only the host MMU can show the same memory at two addresses
+		if(!memM.hasMmuSupport())
+			return;
+
+		memM.set(MemArea_X, 0x1234, 0x123456);
+		verify(memM.get(MemArea_Y, 0x1234) == 0x123456);
+		verify(memM.get(MemArea_P, external + 0x1234) == 0x123456);
+
+		memM.set(MemArea_P, external + 0xffff, 0x654321);
+		verify(memM.get(MemArea_X, 0xffff) == 0x654321);
+
+		// in front of the mirror, each area has its own internal memory
+		memM.set(MemArea_X, mirror - 1, 1);
+		memM.set(MemArea_Y, mirror - 1, 2);
+		memM.set(MemArea_P, mirror - 1, 3);
+		verify(memM.get(MemArea_X, mirror - 1) == 1);
+		verify(memM.get(MemArea_Y, mirror - 1) == 2);
+		verify(memM.get(MemArea_P, mirror - 1) == 3);
+
+		// a different instruction, not just a different operand: the interpreter keeps the handler per address and hands
+		// it the word it fetched, so a stale "inc" would still get "inc b" right
+		const auto incA = assembler.assemble("inc a").word[0];
+		const auto decB = assembler.assemble("dec b").word[0];
+
+		// run "inc a" at _pc, replace it with "dec b" through _alias and run it again
+		auto replaceThroughAlias = [&](const TWord _pc, const TWord _alias, const bool _jit)
+		{
+			dspM.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+			dspM.setALU(true, TReg56(static_cast<TReg56::MyType>(0)));
+
+			dspM.memWriteP(_pc, incA);
+			dspM.memWriteP(_pc + 1, 0x0af080);		// jmp >_pc
+			dspM.memWriteP(_pc + 2, _pc);
+
+			auto run = [&]
+			{
+				dspM.setPC(_pc);
+				if(_jit)
+					dspM.execJit();
+				else
+					dspM.execInterpreter();
+			};
+
+			run();
+			verify(dspM.aluA().var == 1);
+
+			dspM.memWriteP(_alias, decB);
+			run();
+			verify(dspM.aluA().var == 1);
+			verify(dspM.aluB().var == 0xffffffffffffff);
+		};
+
+		if constexpr(g_useJIT)
+		{
+			replaceThroughAlias(0x2000, external + 0x2000, true);
+			replaceThroughAlias(external + 0x3000, 0x3000, true);
+		}
+		replaceThroughAlias(0x4000, external + 0x4000, false);
+		replaceThroughAlias(external + 0x5000, 0x5000, false);
+	}
+
 	void UnitTests::dec()
 	{
 		runTest([&]()
@@ -2245,6 +3730,44 @@ namespace dsp56k
 		{
 			verify(dsp.regs().n[0].var == 0x2a);
 		});
+
+		// LRA Rn,D: PC + Rn, PC being the address of the LRA. Results from sim56300, which also leaves SR alone.
+		struct LraCase { TWord pc; TWord op; TWord rn; TWord rnValue; };
+		static constexpr LraCase lraCases[] =
+		{
+			{ 0x200, 0x04c104, 1, 0x000010 },	// lra r1,x0
+			{ 0x201, 0x04c21b, 2, 0xfffff0 },	// lra r2,n3, wraps at 24 bits
+			{ 0x202, 0x04c30e, 3, 0x000005 },	// lra r3,a
+			{ 0x203, 0x04c40d, 4, 0x800000 },	// lra r4,b1
+		};
+
+		for(size_t i=0; i<std::size(lraCases); ++i)
+		{
+			const auto& c = lraCases[i];
+
+			runTest([&]()
+			{
+				dsp.setSR(0x0003ab);
+				dsp.x0(TWord(0));
+				dsp.regs().n[3].var = 0;
+				dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+				dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(0x00ffffffabcdef)));
+				dsp.regs().r[c.rn].var = c.rnValue;
+				emit(c.op, 0, c.pc);
+			},
+				[&]()
+			{
+				verify(dsp.getSR().var == 0x0003ab);
+				switch(i)
+				{
+				case 0: verify(dsp.x0().var == 0x000210); break;
+				case 1: verify(dsp.regs().n[3].var == 0x0001f1); break;
+				case 2: verify(dsp.aluA().var == 0x00000207000000); break;
+				case 3: verify(dsp.aluB().var == 0x00800203abcdef); break;
+				default: break;
+				}
+			});
+		}
 	}
 
 	void UnitTests::lsl()
@@ -3138,14 +4661,12 @@ namespace dsp56k
 
 	void UnitTests::tfr()
 	{
-		// tfr a,b is a full 56-bit transfer. The assembler's "tfr a,b" may encode as
-		// "move a,b" (Mover) which saturates to 24 bits, so we use raw opcode to ensure
-		// the Tfr instruction (0x200009, JJJ=0 encoding) is tested.
+		// tfr a,b is a full 56-bit transfer, unlike "move a,b" which saturates to 24 bits
 		runTest([&]()
 		{
 			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0x11223344556677)));
 			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0)));
-			emit(0x200009);	// tfr a,b (56-bit transfer)
+			emit("tfr a,b");
 		},
 			[&]()
 		{
@@ -3194,15 +4715,13 @@ namespace dsp56k
 
 	void UnitTests::tcc()
 	{
-		// Tcc_S1D1: tne a,b has two valid encodings (JJJ=0 and JJJ=1)
-		// Test assembler encoding first, then verify alternative encoding matches
-
+		// Tcc_S1D1
 		runTest([&]()
 		{
 			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0xaa112233445566)));
 			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0)));
 			dsp.sr_set(CCR_Z);
-			emit(0x022008);	// tne a,b
+			emit("tne a,b");
 		},
 			[&]()
 		{
@@ -3214,32 +4733,7 @@ namespace dsp56k
 			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0xbb112233445566)));
 			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0)));
 			dsp.sr_clear(CCR_Z);
-			emit(0x022008);	// tne a,b
-		},
-			[&]()
-		{
-			verify(dsp.aluB().var == 0xbb112233445566);
-		});
-
-		// Same tests with alternative JJJ=0 encoding
-		runTest([&]()
-		{
-			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0xaa112233445566)));
-			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0)));
-			dsp.sr_set(CCR_Z);
-			emit(0x022008);	// tne a,b (JJJ=0, alternative encoding)
-		},
-			[&]()
-		{
-			verify(dsp.aluB().var == 0);
-		});
-
-		runTest([&]()
-		{
-			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0xbb112233445566)));
-			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0)));
-			dsp.sr_clear(CCR_Z);
-			emit(0x022008);	// tne a,b (JJJ=0, alternative encoding)
+			emit("tne a,b");
 		},
 			[&]()
 		{
@@ -3927,6 +5421,66 @@ namespace dsp56k
 			verify(dsp.regs().r[2].var == 0x123456);
 		});
 
+		// op_Movem_aa, absolute short P addresses. Results from sim56300: its 56303 model runs these directly, the
+		// 56362 model crashes on low P memory but gives the same results for the long absolute forms.
+		runTest([&]()
+		{
+			dsp.memory().set(MemArea_P, 0x17, 0);
+			dsp.x0(TWord(0x876543));
+			emit(0x071704);										// move x0,p:<$17
+		},
+			[&]()
+		{
+			verify(dsp.memory().get(MemArea_P, 0x17) == 0x876543);
+		});
+
+		runTest([&]()
+		{
+			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+			dsp.memory().set(MemArea_P, 0x17, 0x876543);
+			emit(0x07970e);										// move p:<$17,a
+		},
+			[&]()
+		{
+			verify(dsp.aluA().var == 0xff876543000000);
+		});
+
+		// SSH as the source post-decrements SP, SSH as the destination pre-increments it
+		runTest([&]()
+		{
+			dsp.memory().set(MemArea_P, 0x17, 0);
+			dsp.regs().sp.var = 2;
+			hiword(dsp.reg.ss[2], TReg24(0xabcdef));
+			emit(0x07173c);										// move ssh,p:<$17
+		},
+			[&]()
+		{
+			verify(dsp.memory().get(MemArea_P, 0x17) == 0xabcdef);
+			verify(dsp.regs().sp.var == 1);
+		});
+
+		runTest([&]()
+		{
+			dsp.memory().set(MemArea_P, 0x17, 0x876543);
+			dsp.regs().sp.var = 1;
+			emit(0x07973c);										// move p:<$17,ssh
+		},
+			[&]()
+		{
+			verify(dsp.regs().sp.var == 2);
+			verify(hiword(dsp.reg.ss[2]).var == 0x876543);
+		});
+
+		runTest([&]()
+		{
+			dsp.memory().set(MemArea_P, 0x3f, 0x000305);
+			emit(0x07bf39);										// move p:<$3f,sr
+		},
+			[&]()
+		{
+			verify(dsp.getSR().var == 0x000305);
+		});
+
 		// op_Movex_ea
 		runTest([&]()
 		{
@@ -4355,6 +5909,58 @@ namespace dsp56k
 			verify(dsp.memRead(MemArea_P, 0x23) == 0xc0de);
 		});
 
+		// op_Movep_eaqq, P memory to and from the low I/O addresses in X and Y. Encodings from the sim56300
+		// assembler, which also confirms the address register updates and both directions.
+		runTest([&]()
+		{
+			peripheralsX.write(0xffff85, 0);
+			dsp.memWriteP(0x1000, 0x123456);
+			dsp.regs().r[0].var = 0x1000;
+			emit(0x00d805);										// movep p:(r0)+,x:<<$ffff85
+		},
+			[&]()
+		{
+			verify(dsp.memReadPeriph(MemArea_X, 0xffff85, Movep_eaqq) == 0x123456);
+			verify(dsp.regs().r[0].var == 0x1001);
+		});
+
+		runTest([&]()
+		{
+			peripheralsX.write(0xffff85, 0xc0ffee);
+			dsp.memWriteP(0x1010, 0);
+			dsp.regs().r[1].var = 0x1010;
+			emit(0x00a105);										// movep x:<<$ffff85,p:(r1)
+		},
+			[&]()
+		{
+			verify(dsp.memRead(MemArea_P, 0x1010) == 0xc0ffee);
+			verify(dsp.regs().r[1].var == 0x1010);
+		});
+
+		runTest([&]()
+		{
+			peripheralsY.write(0xffff8c, 0);
+			dsp.memWriteP(0x1011, 0x654321);
+			emit(0x00f04c, 0x001011);							// movep p:>$1011,y:<<$ffff8c
+		},
+			[&]()
+		{
+			verify(dsp.memReadPeriph(MemArea_Y, 0xffff8c, Movep_eaqq) == 0x654321);
+		});
+
+		runTest([&]()
+		{
+			peripheralsY.write(0xffff8c, 0xabcdef);
+			dsp.memWriteP(0x1020, 0);
+			dsp.regs().r[2].var = 0x1021;
+			emit(0x00ba4c);										// movep y:<<$ffff8c,p:-(r2)
+		},
+			[&]()
+		{
+			verify(dsp.memRead(MemArea_P, 0x1020) == 0xabcdef);
+			verify(dsp.regs().r[2].var == 0x1020);
+		});
+
 		// op_Movep_Xqqea
 		runTest([&]()
 		{
@@ -4392,9 +5998,10 @@ namespace dsp56k
 		// op_Movep_SYqq
 		runTest([&]()
 		{
-			peripheralsY.write(0xffff86, 0x112233);
+			// $FFFF87 is reserved, it holds what is written. $FFFF86 is TSR of the ESAI_1, which keeps nothing
+			peripheralsY.write(0xffff87, 0x112233);
 			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0)));
-			emit(0x044f26);	// movep y:<<$ffff86,b
+			emit("movep y:<<$ffff87,b");
 		},
 			[&]()
 		{
@@ -5777,6 +7384,27 @@ namespace dsp56k
 		// scaling applied on the move (value stays in range)
 		chk(0x00200000000000ULL, static_cast<TWord>(SR_S1), 0x400000, "+0.25 scaleUp->0.5");
 		chk(0x00400000000000ULL, static_cast<TWord>(SR_S0), 0x200000, "+0.5 scaleDown->0.25");
+		// Scale Up keeps the sign of an accumulator whose bits 55 and 54 differ (sim56300, SR $000b00)
+		chk(0x807ffeff000000ULL, static_cast<TWord>(SR_S1), 0x800000, "scaleUp big- -> sat-");
+		chk(0x407ffeff000000ULL, static_cast<TWord>(SR_S1), 0x7FFFFF, "scaleUp big+ -> sat+");
+		chk(0x807ffeff000000ULL, static_cast<TWord>(SR_S1 | SR_SA), 0xFF8000, "SA scaleUp big- -> sat-");
+
+		// L reports a limited transfer only: $00:7fffff:000001 fits into 48 bits (sim56300)
+		auto chkL = [&](const uint64_t _a, const TWord _sr, const bool _l)
+		{
+			runTest([&]()
+			{
+				dsp.setSR(_sr);
+				dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(_a)));
+				emit("move a,x0");
+			}, [&]()
+			{
+				const bool l = dsp.sr_test(CCR_L);
+				verify(l == _l);
+			});
+		};
+		chkL(0x807ffeff000000ULL, static_cast<TWord>(SR_S1), true);
+		chkL(0x007fffff000001ULL, 0, false);
 	}
 
 	void UnitTests::max_ccr()
@@ -6815,10 +8443,28 @@ namespace dsp56k
 		repAtVolatileAddress();
 		repTwoWordInstruction();
 		adcSbcCarryChain();
+		movemShortWritesCode();
+		movepWritesCode();
+		doLoopWritesCode();
+		blockOnExtensionWord();
+		dmaDelayedBlockTransfer();
+		dmaBlockTriggeredByRequest();
+		dmaExternalBusWrites();
+		dmaBlockDelayFollowsCounterMode();
+		do_forever();
+		dorShortAddress();
+		trapContinues();
+		loopEndFollowsLA();
+		loopEndFollowsLAFromInterrupt();
+		movepWritesRegister();
 		conditionalCallAtVectorAddress();
 		callInsideLoopAtVectorAddress();
 		do_callAtLoopEnd();
+		doLoopChangesMode();
+		jitBlockAtRegionEnd();
 		do_twoWordCallAtLoopEnd();
+		do_callToLoopEndPlusOne();
+		do_loopTailOutsideItsLoop();
 		do_callNotAtLoopEnd();
 		jsr_rts();
 		ccrBackendParity();
@@ -7294,6 +8940,440 @@ namespace dsp56k
 		}
 	}
 
+	/*	MOVE(M) with an absolute short address writes into the low P memory, where firmware patches its vectors
+		and loads code. A block holding such a write has to end there so the JIT drops any block it overwrote,
+		or the second call below still runs the nop instead of the inc a that replaced it. sim56300: a = 1 and
+		the stack is empty again.
+	*/
+	void UnitTests::movemShortWritesCode()
+	{
+		enableDynamicFastInterrupts(true);
+
+		dsp.resetHW();
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+		dsp.x0(TWord(0x000008));								// inc a
+
+		emitToMemory(0x000000, 0, 0x3e);						// nop, replaced below
+		emitToMemory("rts", 0x3f);
+
+		TWord pc = 0x100;
+		pc = emitToMemory(0x0d003e, 0, pc);						// jsr <$3e, builds the block with the nop
+		pc = emitToMemory(0x073e04, 0, pc);						// move x0,p:<$3e
+		pc = emitToMemory(0x0d003e, 0, pc);						// jsr <$3e
+		const auto returnPC = pc;
+		emitToMemory("nop", pc);
+
+		dsp.setPC(0x100);
+		execUntil(returnPC);
+
+		verify(dsp.memory().get(MemArea_P, 0x3e) == 0x000008);
+		verify(dsp.aluA().var == 1);
+		verify(dsp.regs().sp.var == 0);
+
+		enableDynamicFastInterrupts(false);
+	}
+
+	/*	MOVEP from a low I/O address into P memory is a P write too: the block holding it has to end there, or the
+		second call below still runs the nop that the peripheral value replaced. sim56300: a = 1, stack empty again.
+	*/
+	void UnitTests::movepWritesCode()
+	{
+		dsp.resetHW();
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+		peripheralsY.write(0xffff8c, 0x000008);					// inc a
+		dsp.regs().r[1].var = 0x1000;
+
+		emitToMemory(0x000000, 0, 0x1000);						// nop, replaced below
+		emitToMemory("rts", 0x1001);
+
+		TWord pc = 0x100;
+		pc = emitToMemory(0x0bf080, 0x001000, pc);				// jsr >$1000, builds the block with the nop
+		pc = emitToMemory(0x00a14c, 0, pc);						// movep y:<<$ffff8c,p:(r1)
+		pc = emitToMemory(0x0bf080, 0x001000, pc);				// jsr >$1000
+		const auto returnPC = pc;
+		emitToMemory("nop", pc);
+
+		dsp.setPC(0x100);
+		execUntil(returnPC);
+
+		verify(dsp.memory().get(MemArea_P, 0x1000) == 0x000008);
+		verify(dsp.aluA().var == 1);
+		verify(dsp.regs().sp.var == 0);
+	}
+
+	/*	A DO loop whose last instruction writes P memory, the way firmware patches its own code while it runs. The block
+		that ends the loop classified itself as a loop end, not as a P write, so nothing checked the write, and the loop ran
+		all its iterations inside the block, which keeps only one written address anyway. The second call below still ran
+		the two nops it had compiled before. Both words are rewritten to inc a, so a = 2 and the stack is empty again.
+	*/
+	void UnitTests::doLoopWritesCode()
+	{
+		dsp.resetHW();
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+		dsp.x0(TWord(0x000008));								// inc a
+		dsp.regs().r[1].var = 0x1100;
+
+		emitToMemory(0x000000, 0, 0x1100);						// nop, replaced below
+		emitToMemory(0x000000, 0, 0x1101);						// nop, replaced below
+		emitToMemory("rts", 0x1102);
+
+		TWord pc = 0x100;
+		pc = emitToMemory(0x0bf080, 0x001100, pc);				// jsr >$1100, builds the block with the nops
+		pc = emitToMemory(0x060280, pc + 2, pc);				// do #2, the loop is the one instruction behind it
+		pc = emitToMemory(0x075984, 0, pc);						// move x0,p:(r1)+
+		pc = emitToMemory(0x0bf080, 0x001100, pc);				// jsr >$1100
+		const auto returnPC = pc;
+		emitToMemory("nop", pc);
+
+		dsp.setPC(0x100);
+		execUntil(returnPC);
+
+		verify(dsp.memory().get(MemArea_P, 0x1100) == 0x000008);
+		verify(dsp.memory().get(MemArea_P, 0x1101) == 0x000008);
+		verify(dsp.aluA().var == 2);
+		verify(dsp.regs().sp.var == 0);
+	}
+
+	/*	A block that starts on a later word of another instruction: its extension word, or the instruction a REP repeats.
+		Code can jump there, and such a block also survives a rewrite of P memory that leaves its word as it was. The JIT
+		used to build the other instruction over it anyway. Two blocks owned one word: occupyArea asserted, and without
+		asserts a later write to that word left one of them in place, and its callers ran the old code.
+	*/
+	void UnitTests::blockOnExtensionWord()
+	{
+		auto call = [this](const TWord _callSite, const TWord _target)
+		{
+			emitToMemory(0x0d0000 | _target, 0, _callSite);		// jsr _target
+			emitToMemory("nop", _callSite + 1);
+
+			dsp.setPC(_callSite);
+			execUntil(_callSite + 1);
+
+			verify(dsp.regs().sp.var == 0);
+		};
+
+		struct Case
+		{
+			TWord entry;	// start of the block that gets the move
+			TWord move;		// move #>$c,x0 - its extension word $00000c is an rts
+		};
+
+		// the move starts its block, or follows a nop in it
+		for(const auto& c : {Case{0xd00, 0xd00}, Case{0xd10, 0xd11}})
+		{
+			dsp.resetHW();
+			dsp.regs().r[0] = TReg24(0);
+			dsp.x0(static_cast<TWord>(0));
+
+			const auto extensionWord = c.move + 1;
+
+			if(c.entry != c.move)
+				emitToMemory("nop", c.entry);
+			emitToMemory("move #>$c,x0", c.move);
+			emitToMemory("rts", c.move + 2);
+
+			call(c.entry + 8, extensionWord);		// a block of its own on the extension word, it returns at once
+			call(c.entry + 10, c.entry);			// the move over it
+			verify(dsp.x0().var == 0x00000c);
+
+			emitToMemory("move (r0)+", extensionWord);
+			call(c.entry + 8, extensionWord);		// same call site as before, must not reach the old rts
+			verify(dsp.regs().r[0].var == 1);
+		}
+
+		// The extension word is a jump back to the move. The move is compiled as the child of the block on that word
+		// while that block is still being generated, so it cannot replace it right away.
+		dsp.resetHW();
+		dsp.x0(static_cast<TWord>(0));
+
+		emitToMemory("move #>$c,x0", 0xd20);
+		emitToMemory(0x0c0d20, 0, 0xd21);			// jmp $d20, and the value that the move loads
+		emitToMemory("rts", 0xd22);
+
+		call(0xd28, 0xd21);
+		verify(dsp.x0().var == 0x0c0d20);
+
+		emitToMemory("rts", 0xd21);
+		call(0xd2a, 0xd20);
+		verify(dsp.x0().var == 0x00000c);
+
+		// a REP takes the instruction it repeats along
+		dsp.resetHW();
+		dsp.regs().r[0] = TReg24(0);
+		dsp.regs().r[1] = TReg24(0);
+
+		emitToMemory("rep #$3", 0xd30);
+		emitToMemory("move (r0)+", 0xd31);
+		emitToMemory("rts", 0xd32);
+
+		call(0xd38, 0xd31);							// the repeated instruction on its own, once
+		call(0xd3a, 0xd30);							// and three times with the REP
+		verify(dsp.regs().r[0].var == 4);
+
+		emitToMemory("move (r1)+", 0xd31);
+		call(0xd38, 0xd31);
+		call(0xd3a, 0xd30);
+		verify(dsp.regs().r[0].var == 4);
+		verify(dsp.regs().r[1].var == 4);
+	}
+
+	/*	DOR X:aa and DOR Y:aa take the loop count from the word stored at the short address. sim56300: a count of 3 runs
+		the two instruction body three times, 2 twice, 0 skips the loop, and the loop is retired every time.
+	*/
+	void UnitTests::dorShortAddress()
+	{
+		struct Case
+		{
+			TWord op;
+			EMemArea area;
+			TWord address;
+			TWord count;
+		};
+
+		static constexpr Case cases[] =
+		{
+			{ 0x061010, MemArea_X, 0x10, 3 },		// dor x:<$10
+			{ 0x061150, MemArea_Y, 0x11, 2 },		// dor y:<$11
+			{ 0x061010, MemArea_X, 0x10, 0 },
+		};
+
+		for(const auto& c : cases)
+		{
+			dsp.resetHW();
+			dsp.regs().r[0].var = 0;
+			dsp.regs().r[1].var = 0;
+			dsp.memory().set(c.area, c.address, c.count);
+
+			TWord pc = 0x300;
+			pc = emitToMemory(c.op, 0x000003, pc);				// $300: dor, last instruction of the loop at $303
+			pc = emitToMemory("move (r0)+", pc);				// $302
+			pc = emitToMemory("move (r1)+", pc);				// $303
+			emitToMemory("rts", pc);							// $304
+
+			pc = 0x100;
+			pc = emitToMemory("jsr $300", pc);
+			const auto returnPC = pc;
+			emitToMemory("nop", pc);
+
+			dsp.setPC(0x100);
+			execUntil(returnPC);
+
+			verify(dsp.regs().r[0].var == c.count);
+			verify(dsp.regs().r[1].var == c.count);
+			verify(dsp.regs().sp.var == 0);
+			verify((dsp.getSR().var & SR_LF) == 0);
+		}
+	}
+
+	/*	TRAP, TRAPcc and ILLEGAL stop in an attached debugger and otherwise carry on with the next instruction. Nothing
+		they do may disturb the registers or the CCR, whichever way the condition of TRAPcc goes.
+	*/
+	void UnitTests::trapContinues()
+	{
+		dsp.resetHW();
+		dsp.setSR(0x000300);								// C clear: trapcc is taken, trapcs is not
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0x00123456789abc)));
+		dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(0x00fedcba987654)));
+		dsp.regs().r[0].var = 0;
+
+		TWord pc = 0x600;
+		pc = emitToMemory("move (r0)+", pc);
+		pc = emitToMemory(0x000006, 0, pc);					// trap
+		pc = emitToMemory("move (r0)+", pc);
+		pc = emitToMemory(0x000010, 0, pc);					// trapcc, taken
+		pc = emitToMemory("move (r0)+", pc);
+		pc = emitToMemory(0x000018, 0, pc);					// trapcs, not taken
+		pc = emitToMemory("move (r0)+", pc);
+		pc = emitToMemory(0x000005, 0, pc);					// illegal
+		pc = emitToMemory("move (r0)+", pc);
+		emitToMemory("rts", pc);
+
+		pc = 0x100;
+		pc = emitToMemory("jsr $600", pc);
+		const auto returnPC = pc;
+		emitToMemory("nop", pc);
+
+		dsp.setPC(0x100);
+		execUntil(returnPC);
+
+		verify(dsp.regs().r[0].var == 5);
+		verify(dsp.aluA().var == 0x00123456789abc);
+		verify(dsp.aluB().var == 0x00fedcba987654);
+		verify((dsp.getSR().var & 0xff) == 0);
+		verify(dsp.regs().sp.var == 0);
+	}
+
+	/*	The DSP ends a loop by comparing the address it fetches with LA, so writing LA moves the end of the loop that is
+		running. The JIT compiles blocks against its loop registry instead and has to move the registry along, see
+		Jit::checkLoopEnd. sim56300, a DO FOREVER that writes LA in its first instruction and leaves through ENDDO once b
+		has counted down: moved out from $306 to $308 all three counters reach 2, moved in from $308 to $306 only r0 does.
+		Running the DO again loads LA from its operand, so a loop whose end was moved has to end there once the write is gone.
+
+		The write is not directly in front of either end: the DSP has already fetched the next instruction and compares it
+		with the old LA, which neither engine models.
+	*/
+	void UnitTests::loopEndFollowsLA()
+	{
+		struct Case
+		{
+			TWord base;
+			TWord doLoopEnd;		// last instruction of the loop according to the DO
+			TWord newLoopEnd;		// written to LA in the loop body, 0 = no write
+			TWord r1r2;
+		};
+
+		static constexpr Case cases[] =
+		{
+			{ 0x300, 0x306, 0x308, 2 },		// moved out
+			{ 0x700, 0x708, 0x706, 0 },		// moved in
+			{ 0x300, 0x306, 0x000, 0 },		// the first program again without the write: back at the DO's end
+		};
+
+		for(const auto& c : cases)
+		{
+			dsp.resetHW();
+			dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(3)));
+			for(auto r = 0; r < 3; ++r)
+				dsp.regs().r[r].var = 0;
+
+			TWord pc = c.base;
+			pc = emitToMemory(0x000203, c.doLoopEnd, pc);			// +0: do forever
+			if(c.newLoopEnd)
+			{
+				pc = emitToMemory(0x05f43e, c.newLoopEnd, pc);		// +2: move #>newLoopEnd,la
+			}
+			else
+			{
+				pc = emitToMemory("nop", pc);
+				pc = emitToMemory("nop", pc);
+			}
+			pc = emitToMemory("dec b", pc);							// +4
+			pc = emitToMemory(0x0ea000 | (c.base + 0x10), 0, pc);	// +5: jeq +$10
+			pc = emitToMemory("move (r0)+", pc);					// +6
+			pc = emitToMemory("move (r1)+", pc);					// +7
+			emitToMemory("move (r2)+", pc);							// +8
+			emitToMemory("enddo", c.base + 0x10);
+			emitToMemory("rts", c.base + 0x11);
+
+			pc = 0x100;
+			pc = emitToMemory(0x0d0000 | c.base, 0, pc);			// jsr base
+			const auto returnPC = pc;
+			emitToMemory("nop", pc);
+
+			dsp.setPC(0x100);
+			execUntil(returnPC, 1000);
+
+			verify(dsp.regs().r[0].var == 2);
+			verify(dsp.regs().r[1].var == c.r1r2);
+			verify(dsp.regs().r[2].var == c.r1r2);
+			verify(dsp.regs().sp.var == 0);
+			verify((dsp.getSR().var & (SR_LF | SR_FV)) == 0);
+		}
+	}
+
+	/*	The same through an interrupt, which is how firmware usually grows a running main loop: a fast interrupt whose
+		vector writes LA, either as an immediate or read from a peripheral the way a host command does. IRQA is pending
+		while the reset IPL masks it and is unmasked inside the loop, so it arrives at the same point in both engines,
+		early in the first pass and away from either loop end.
+	*/
+	void UnitTests::loopEndFollowsLAFromInterrupt()
+	{
+		struct Case
+		{
+			TWord base;
+			TWord doLoopEnd;
+			TWord newLoopEnd;
+			TWord r4r5;
+			bool fromPeripheral;
+		};
+
+		static constexpr Case cases[] =
+		{
+			{ 0x800, 0x808, 0x80a, 2, false },		// moved out
+			{ 0x900, 0x90a, 0x908, 0, false },		// moved in
+			{ 0xa00, 0xa08, 0xa0a, 2, true },		// moved out by movep x:<<$ffffc5,la
+			{ 0xb00, 0xb0a, 0xb08, 0, true },		// moved in by movep x:<<$ffffc5,la
+		};
+
+		for(const auto& c : cases)
+		{
+			dsp.resetHW();
+			dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(3)));
+			for(auto r = 0; r < 6; ++r)
+				dsp.regs().r[r].var = 0;
+
+			if(c.fromPeripheral)
+			{
+				peripheralsX.write(0xffffc5, c.newLoopEnd);
+				emitToMemory(0x087e05, 0, 0x10);					// IRQA vector: movep x:<<$ffffc5,la
+				emitToMemory(0x000000, 0, 0x11);					// nop, the second instruction of the fast interrupt
+			}
+			else
+			{
+				emitToMemory(0x05f43e, c.newLoopEnd, 0x10);			// IRQA vector: move #>newLoopEnd,la
+			}
+
+			TWord pc = c.base;
+			pc = emitToMemory(0x000203, c.doLoopEnd, pc);			// +0: do forever
+			pc = emitToMemory(0x00fcb8, 0, pc);						// +2: andi #$fc,mr, IRQA is taken after this
+			pc = emitToMemory("dec b", pc);							// +3
+			pc = emitToMemory(0x0ea000 | (c.base + 0x10), 0, pc);	// +4: jeq +$10
+			pc = emitToMemory("move (r3)+", pc);					// +5
+			pc = emitToMemory("move (r0)+", pc);					// +6
+			pc = emitToMemory("move (r1)+", pc);					// +7
+			pc = emitToMemory("move (r2)+", pc);					// +8
+			pc = emitToMemory("move (r4)+", pc);					// +9
+			emitToMemory("move (r5)+", pc);							// +a
+			emitToMemory("enddo", c.base + 0x10);
+			emitToMemory("rts", c.base + 0x11);
+
+			pc = 0x100;
+			pc = emitToMemory(0x0d0000 | c.base, 0, pc);			// jsr base
+			const auto returnPC = pc;
+			emitToMemory("nop", pc);
+
+			dsp.injectInterrupt(0x10);
+
+			dsp.setPC(0x100);
+			execUntil(returnPC, 1000);
+
+			for(auto r = 0; r < 4; ++r)
+				verify(dsp.regs().r[r].var == 2);
+			verify(dsp.regs().r[4].var == c.r4r5);
+			verify(dsp.regs().r[5].var == c.r4r5);
+			verify(dsp.regs().sp.var == 0);
+			verify((dsp.getSR().var & (SR_LF | SR_FV)) == 0);
+		}
+	}
+
+	/*	MOVEP from an I/O address into a register writes that register, and the JIT's register analysis has to know it.
+		Here it is a modulo register, which changes how the address register steps in the same block. sim56300: m0 = 3
+		read from a peripheral turns r0 = 2 into 3 and then 0 after two (r0)+.
+	*/
+	void UnitTests::movepWritesRegister()
+	{
+		dsp.resetHW();
+		dsp.regs().r[0].var = 2;
+		peripheralsX.write(0xffffc5, 3);
+
+		TWord pc = 0xc00;
+		pc = emitToMemory(0x086005, 0, pc);						// movep x:<<$ffffc5,m0
+		pc = emitToMemory("move (r0)+", pc);
+		pc = emitToMemory("move (r0)+", pc);
+		emitToMemory("rts", pc);
+
+		pc = 0x100;
+		pc = emitToMemory("jsr $c00", pc);
+		const auto returnPC = pc;
+		emitToMemory("nop", pc);
+
+		dsp.setPC(0x100);
+		execUntil(returnPC);
+
+		verify(dsp.regs().m[0].var == 3);
+		verify(dsp.regs().r[0].var == 0);
+	}
+
 	/*	A conditional call in the vector region. This is a GUARD, not a reproduction: it passes even
 		without the fix, because a conditional branch makes the block prologue pre-write PC = pcNext,
 		which happens to be the very address the call needs to push. So bsset/bsclr/jsset in vector
@@ -7359,6 +9439,103 @@ namespace dsp56k
 		verify((dsp.regs().sr.var & SR_LF) == 0);
 
 		enableDynamicFastInterrupts(false);
+	}
+
+	/*	A DO loop body that is a single block iterates inside the block, and a block is compiled for the addressing modes
+		and SR mode bits at its start. A body that changes them as its last instruction, by an Mn or an MR write, ran
+		the remaining iterations with the old mode (EMU-116)
+	*/
+	void UnitTests::doLoopChangesMode()
+	{
+		// m1 becomes modulo 2 at the end of the first iteration: linear $100 -> $101, then modulo 2 based at $100,
+		// $101 -> $100 -> $101
+		dsp.resetHW();
+		dsp.regs().r[1].var = 0x100;
+		dsp.regs().m[1].var = 0xffffff;
+		dsp.x0(TWord(0x000001));
+
+		TWord pc = 0x100;
+		pc = emitToMemory("do #$3,>$104", pc);					// $100-$101, loop end at $103
+		pc = emitToMemory("move x:(r1)+,x1", pc);				// $102
+		pc = emitToMemory("move x0,m1", pc);					// $103, last instruction of the loop
+		auto returnPC = pc;
+		emitToMemory("nop", pc);
+
+		dsp.setPC(0x100);
+		execUntil(returnPC);
+
+		verify(dsp.regs().m[1].var == 1);
+		verify(dsp.regs().r[1].var == 0x101);
+
+		// scaling up from the end of the first iteration: the first move writes a1, the others a1 << 1
+		dsp.resetHW();
+		dsp.regs().r[2].var = 0x200;
+		dsp.regs().m[2].var = 0xffffff;
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0x00100000000000)));
+		for(TWord i=0; i<3; ++i)
+			dsp.memory().set(MemArea_X, 0x200 + i, 0);
+
+		pc = 0x180;
+		pc = emitToMemory("do #$3,>$184", pc);					// $180-$181, loop end at $183
+		pc = emitToMemory("move a,x:(r2)+", pc);				// $182
+		pc = emitToMemory("ori #$08,mr", pc);					// $183, S1, last instruction of the loop
+		returnPC = pc;
+		emitToMemory("nop", pc);
+
+		dsp.setPC(0x180);
+		execUntil(returnPC);
+
+		verify(dsp.memory().get(MemArea_X, 0x200) == 0x100000);
+		verify(dsp.memory().get(MemArea_X, 0x201) == 0x200000);
+		verify(dsp.memory().get(MemArea_X, 0x202) == 0x200000);
+
+		dsp.resetHW();
+	}
+
+	/*	The JIT keeps its blocks in arrays that cover all of P memory, and the regions of them that nothing has written yet
+		share one default page. A block that started at the last entry of such a region made only the next one private
+		and wrote its entry into the shared page, where every untouched region saw it at that offset: a write to P memory
+		there destroyed the block, a lookup there found it
+	*/
+	void UnitTests::jitBlockAtRegionEnd()
+	{
+		dsp.resetHW();
+		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+		dsp.regs().m[1].var = 0xffffff;
+		dsp.x0(TWord(0xffffff));
+
+		// the last entries of two regions of 16384 words that no other test uses
+		constexpr TWord pc = 0x5ffff;
+		constexpr TWord otherPC = 0x77fff;
+		constexpr TWord returnPC = 0x70000;
+
+		// m1 keeps its mode. The write keeps the block from being linked to the block at returnPC, which would run on
+		// into the empty memory behind it instead of going back to the dispatcher there
+		auto p = emitToMemory("inc a", pc);
+		p = emitToMemory("move x0,m1", p);
+		emitToMemory(0x0af080, returnPC, p);					// jmp >returnPC
+
+		emitToMemory("nop", returnPC);
+
+		auto run = [&]
+		{
+			dsp.setPC(pc);
+			execUntil(returnPC);
+		};
+
+		run();
+
+		const auto func = dsp.m_jitEntries[pc];
+
+		emitToMemory("inc b", otherPC);						// any change, a nop would not change the empty memory there
+
+		verify(dsp.m_jitEntries[pc] == func);
+
+		run();
+
+		verify(dsp.aluA().var == 2);
+
+		dsp.resetHW();
 	}
 
 	void UnitTests::do_callAtLoopEnd()
@@ -7460,6 +9637,117 @@ namespace dsp56k
 		verifyLoopRetired(5);
 	}
 
+	/*	A loop ends at the fetch of its last word. A call from the body to the code right behind the loop lands at LA+1
+		too, and the interpreter took that for a loop end: the code there never ran and the call's return address stayed
+		on the stack. Found by helica1 (dsp56300 PR #15). The bodies count before they call, so a broken loop end still
+		terminates instead of hanging the test
+	*/
+	void UnitTests::do_callToLoopEndPlusOne()
+	{
+		for(const auto forever : {false, true})
+		{
+			dsp.resetHW();
+			dsp.regs().n[4] = TReg24(4);
+			dsp.regs().r[0] = TReg24(0);
+			dsp.regs().r[1] = TReg24(0);
+			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(4)));
+
+			TWord pc = 0x100;
+			pc = emitToMemory(forever ? "jsr $620" : "jsr $600", pc);
+			const auto returnPC = pc;
+			emitToMemory("nop", pc);
+
+			if(forever)
+			{
+				pc = emitToMemory(0x000203, 0x000626, 0x620);	// $620: do forever, LA = $626
+				pc = emitToMemory("dec a", pc);					// $622
+				pc = emitToMemory("brkeq", pc);					// $623: the way out after four passes
+				pc = emitToMemory("move (r0)+", pc);			// $624
+				pc = emitToMemory("jsr $627", pc);				// $625: calls LA+1
+			}
+			else
+			{
+				pc = emitToMemory("do n4,>$605", 0x600);		// $600-$601, LA = $604
+				pc = emitToMemory("move (r0)+", pc);			// $602
+				pc = emitToMemory("jsr $605", pc);				// $603: calls LA+1
+			}
+			pc = emitToMemory("nop", pc);						// LA
+			pc = emitToMemory("move (r1)+", pc);				// LA+1: the callee, and the way out of the loop
+			emitToMemory("rts", pc);
+
+			dsp.setPC(0x100);
+			execUntil(returnPC);
+
+			// four passes, each calls once, the way out runs the callee once more. DO FOREVER leaves on its fourth pass
+			// before it counts
+			verifyLoopRetired(forever ? 3 : 4);
+			verify(dsp.regs().r[1].var == (forever ? 4u : 5u));
+			verify((dsp.getSR().var & SR_FV) == 0);
+		}
+	}
+
+	/*	Code that jumps into the tail of a DO loop runs the loop's last instruction outside the loop. A boot loader in the
+		interrupt vector region does that, also from inside a loop of its own, the vector region only makes the blocks
+		shorter. The DSP ends a loop when it fetches from LA, so the tail ends nothing then. The JIT went wrong twice:
+		- the tail ran before the loop's DO was ever compiled and registering the loop later did not recompile it, so the
+		  loop ran its body once and the RTS behind it returned through the DO's stack entry
+		- once the loop was known, the tail ended whatever loop was running, as only LF was tested
+		The subroutine is called three times: the shortcut into the tail, the loop, and the shortcut inside another loop
+	*/
+	void UnitTests::do_loopTailOutsideItsLoop()
+	{
+		for(const auto vector : {false, true})
+		{
+			enableDynamicFastInterrupts(vector);
+
+			dsp.resetHW();
+			dsp.regs().r[0] = TReg24(0);
+			dsp.regs().r[1] = TReg24(0);
+			dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(0)));
+
+			// the JIT keeps its loop registry for the whole DSP, so each variant has addresses of its own
+			TWord pc = vector ? 0xe0 : 0x640;
+			if(vector)
+			{
+				pc = emitToMemory("tst b", pc);					// $e0
+				pc = emitToMemory("jeq $e6", pc);				// $e1: the shortcut into the tail of the loop
+				pc = emitToMemory("do #4,>$e7", pc);			// $e2-$e3, LA = $e6
+			}
+			else
+			{
+				pc = emitToMemory("tst b", pc);					// $640
+				pc = emitToMemory("jeq $646", pc);				// $641
+				pc = emitToMemory("do #4,>$647", pc);			// $642-$643, LA = $646
+			}
+			pc = emitToMemory("move (r0)+", pc);				// the body
+			pc = emitToMemory("nop", pc);
+			pc = emitToMemory("move (r1)+", pc);				// LA, also run by the shortcut
+			emitToMemory("rts", pc);
+
+			const auto* call = vector ? "jsr $e0" : "jsr $640";
+
+			pc = 0x100;
+			pc = emitToMemory(call, pc);						// $100, b = 0: the shortcut
+			pc = emitToMemory("inc b", pc);
+			pc = emitToMemory(call, pc);						// $102, b != 0: the loop
+			pc = emitToMemory("clr b", pc);
+			pc = emitToMemory("do #2,>$108", pc);				// $104-$105, LA = $107
+			pc = emitToMemory(call, pc);						// $106, b = 0: the shortcut inside another loop
+			pc = emitToMemory("nop", pc);
+			const auto returnPC = pc;
+			emitToMemory("nop", pc);
+
+			dsp.setPC(0x100);
+			execUntil(returnPC);
+
+			// four passes, and three shortcuts ran the tail
+			verifyLoopRetired(4);
+			verify(dsp.regs().r[1].var == 7);
+		}
+
+		enableDynamicFastInterrupts(false);
+	}
+
 	void UnitTests::do_multi()
 	{
 		// do #5: loop body adds 1 to a, five times
@@ -7550,10 +9838,6 @@ namespace dsp56k
 		verify(dsp.aluA().var == 0x00000002000000);
 	}
 
-	/*	JIT only, called from the JitUnittests constructor rather than runAllTests: the
-		interpreter has no DO FOREVER, op_DoForever and op_DorForever are still
-		errNotImplemented stubs there.
-	*/
 	void UnitTests::do_forever()
 	{
 		/*	DO FOREVER differs from a counted DO in two ways: it never loads the loop counter, and it
@@ -7565,33 +9849,40 @@ namespace dsp56k
 			The assembler cannot reach its own "do forever," path, the special case only runs when
 			the mnemonic "do" is not found and it always is, so the two words are emitted directly.
 			That is the encoding the NL3 firmware uses, $000203 with the loop end address behind it.
+			DOR FOREVER is $000202 with the loop end relative to itself, sim56300's assembler agrees.
 		*/
-		dsp.resetHW();
-		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
-		dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0x00000001000000)));
+		for(const auto dor : {false, true})
+		{
+			dsp.resetHW();
+			dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+			dsp.setALU(true , TReg56(static_cast<TReg56::MyType>(0x00000001000000)));
 
-		// a counted DO would overwrite this, and would stop after a single pass
-		dsp.regs().lc.var = 0x123456;
+			// a counted DO would overwrite this, and would stop after a single pass
+			dsp.regs().lc.var = 0x123456;
 
-		TWord pc = 0x400;
-		pc = emitToMemory("jsr $500", pc);
-		const auto returnPC = pc;
-		emitToMemory("nop", pc);
+			TWord pc = 0x400;
+			pc = emitToMemory("jsr $500", pc);
+			const auto returnPC = pc;
+			emitToMemory("nop", pc);
 
-		pc = 0x500;
-		pc = emitToMemory("do forever, >$505", pc);	// $500: do forever, loop end at $504
-		pc = emitToMemory("add b,a", pc);			// $502: the body
-		pc = emitToMemory("enddo", pc);				// $503: leave the loop
-		pc = emitToMemory("nop", pc);				// $504: last instruction in the loop
-		emitToMemory("rts", pc);					// $505: reached once the loop is over
+			pc = 0x500;
+			if(dor)
+				pc = emitToMemory(0x000202, 0x000004, pc);		// $500: dor forever, loop end at $500 + 4
+			else
+				pc = emitToMemory(0x000203, 0x000504, pc);		// $500: do forever, loop end at $504
+			pc = emitToMemory("add b,a", pc);			// $502: the body
+			pc = emitToMemory("enddo", pc);				// $503: leave the loop
+			pc = emitToMemory("nop", pc);				// $504: last instruction in the loop
+			emitToMemory("rts", pc);					// $505: reached once the loop is over
 
-		dsp.setPC(0x400);
-		execUntil(returnPC);
+			dsp.setPC(0x400);
+			execUntil(returnPC);
 
-		verify(dsp.aluA().var == 0x00000001000000);
-		verify(dsp.regs().lc.var == 0x123456);
-		verify((dsp.getSR().var & SR_LF) == 0);
-		verify((dsp.getSR().var & SR_FV) == 0);
+			verify(dsp.aluA().var == 0x00000001000000);
+			verify(dsp.regs().lc.var == 0x123456);
+			verify((dsp.getSR().var & SR_LF) == 0);
+			verify((dsp.getSR().var & SR_FV) == 0);
+		}
 	}
 
 	void UnitTests::jsr_rts()
@@ -7722,6 +10013,188 @@ namespace dsp56k
 		verify(tcf(0));
 	}
 
+
+	/*	A timer that restarts on compare (TRM) with a period shorter than the counts one timer update adds. The update
+		reloaded TLR plus everything it had counted past TCPR, which left the counter above TCPR, and a counter above
+		TCPR only reaches it again after the 24 bit overflow: the compare stopped for millions of counts
+	*/
+	void UnitTests::timerRestartShortPeriod()
+	{
+		constexpr TWord compare = 99;
+
+		const auto tcf = [&]() { return (peripheralsX.getTimers().readTCSR(2) & (1 << Timer::M_TCF)) != 0; };
+
+		dsp.memWritePeriph(MemArea_X, Timers::M_TCPR2, compare);
+		dsp.memWritePeriph(MemArea_X, Timers::M_TLR2, 0);
+
+		dsp.memWriteP(0x100, 0x000000);				// nop
+		emitToMemory("jmp $100", 0x101);
+		dsp.setPC(0x100);
+
+		constexpr TWord control = (1 << Timer::M_TE) | (1 << Timer::M_TRM);
+		dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, control);
+
+		for(int round = 0; round < 4; ++round)
+		{
+			for(uint32_t i = 0; i < 8192; ++i)
+				execStep();
+
+			verify(tcf());
+			verify(peripheralsX.getTimers().readTCR(2) <= compare);
+
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, control | (1 << Timer::M_TCF));	// writing TCF clears it
+			verify(!tcf());
+		}
+
+		dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, 0);
+	}
+
+	/*	PWM with TRM counts from TLR up to the wrap to zero, the overflow, and the count after it reloads TLR. The
+		compare fires once a period if TCPR lies in TLR..$FFFFFF and never otherwise, which firmware uses to hold the
+		output at one level. In the reference simulator TLR $FFDFF8 with TCPR 0 raised no compare interrupt at all, TLR
+		$FFFBFE with TCPR $FFFF9F one per overflow. The emulator raised the first on every timer update. In timer mode
+		the wrap to zero is the overflow, not a compare with a TCPR of zero either, but a timer with TRM restarts after
+		it all the same: a period of $1000000 - TLR + 1, which firmware runs a software UART with. The counts below run
+		the same setups as the simulator did
+	*/
+	void UnitTests::timerPwmCompare()
+	{
+		struct Case { TWord tcsr; TWord tlr; TWord tcpr; bool compares; bool restarts; };
+
+		constexpr TWord interrupts = (1 << Timer::M_TE) | (1 << Timer::M_TOIE) | (1 << Timer::M_TCIE);
+		constexpr TWord pwm = interrupts | (7 << Timer::M_TC0) | (1 << Timer::M_TRM);
+
+		constexpr Case cases[] =
+		{
+			{pwm,        0xffdff8, 0x000000, false, true},		// TCPR outside TLR..$FFFFFF
+			{pwm,        0xfffbfe, 0xffff9f, true,  true},		// once a period
+			{interrupts, 0xffdff8, 0x000000, false, false},		// timer mode, no TRM: the wrap to zero is no compare
+			{interrupts | (1 << Timer::M_TRM), 0xfff350, 0x000000, false, true},	// ... and with TRM it restarts there
+		};
+
+		// fast interrupts count them: compares in r7, overflows in r6
+		emitToMemory("move (r7)+", Vba_TIMER2_Compare);
+		emitToMemory("nop", Vba_TIMER2_Compare + 1);
+		emitToMemory("move (r6)+", Vba_TIMER2_Overflow);
+		emitToMemory("nop", Vba_TIMER2_Overflow + 1);
+
+		dsp.memWriteP(0x100, 0x000000);				// nop
+		emitToMemory("jmp $100", 0x101);
+
+		for (const auto& c : cases)
+		{
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, 0);
+			dsp.memWritePeriph(MemArea_X, Timers::M_TLR2, c.tlr);
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCPR2, c.tcpr);
+
+			dsp.regs().r[6] = TReg24(0);
+			dsp.regs().r[7] = TReg24(0);
+			dsp.regs().m[6] = TReg24(0xffffff);
+			dsp.regs().m[7] = TReg24(0xffffff);
+
+			const auto sr = dsp.getSR().var;
+			dsp.setSR(sr & ~0x300);
+			dsp.setPC(0x100);
+
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, c.tcsr);
+
+			for(uint32_t i = 0; i < 200000; ++i)
+				execStep();
+
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, 0);
+			dsp.setSR(sr);
+
+			const auto compares = dsp.regs().r[7].var;
+			const auto overflows = dsp.regs().r[6].var;
+
+			verify(c.restarts ? overflows > 2 : overflows == 1);
+			verify(c.compares ? (compares > 0 && compares + 1 >= overflows && overflows + 1 >= compares) : compares == 0);
+		}
+	}
+
+	/*	A timer with TRM restarts one count after the count that reached TCPR, in PWM mode one count after the wrap to
+		zero: a period is one count longer than the distance from TLR. The reference simulator measured 100.0 counts for
+		TLR 0 and TCPR 99, 1000.0 for TCPR 999, 900.1 for TLR 100 and TCPR 999, 33.0 for TLR $FFFFF0 and TCPR $10, 3249
+		for TLR $FFF350 and TCPR 0, 257.0 and 4097.0 for PWM with TLR $FFFF00 and $FFF000. The emulator counted one
+		less. Short periods make that tell here
+	*/
+	void UnitTests::timerRestartPeriod()
+	{
+		struct Case { TWord tcsr; TWord tlr; TWord tcpr; uint64_t period; bool compares; };
+
+		constexpr TWord trm = (1 << Timer::M_TE) | (1 << Timer::M_TOIE) | (1 << Timer::M_TCIE) | (1 << Timer::M_TRM);
+
+		constexpr Case cases[] =
+		{
+			{trm,                      0x000000, 0x000020, 33, true},		// timer mode
+			{trm,                      0xfffff0, 0x000010, 33, true},		// timer mode, through the wrap
+			{trm,                      0xfffff0, 0x000000, 17, false},		// TCPR 0: restarts after the wrap
+			{trm | (7 << Timer::M_TC0), 0xfffff0, 0xfffff8, 17, true},		// PWM
+		};
+
+		// fast interrupts count them: compares in r7, overflows in r6
+		emitToMemory("move (r7)+", Vba_TIMER2_Compare);
+		emitToMemory("nop", Vba_TIMER2_Compare + 1);
+		emitToMemory("move (r6)+", Vba_TIMER2_Overflow);
+		emitToMemory("nop", Vba_TIMER2_Overflow + 1);
+
+		dsp.memWriteP(0x100, 0x000000);				// nop
+		emitToMemory("jmp $100", 0x101);
+
+		// an update reports each event once, so one count per update. Periods stay long enough to serve each interrupt
+		auto& timers = peripheralsX.getTimers();
+		timers.setTimerUpdateInterval(2);
+
+		// the update that the old interval scheduled is still ahead. The first update after an enable counts the time
+		// since the previous one, so a late one would swallow periods
+		dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, 0);
+		dsp.setPC(0x100);
+		for(uint32_t i = 0; i < 8192; ++i)
+			execStep();
+
+		for (const auto& c : cases)
+		{
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, 0);
+			dsp.memWritePeriph(MemArea_X, Timers::M_TLR2, c.tlr);
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCPR2, c.tcpr);
+
+			dsp.regs().r[6] = TReg24(0);
+			dsp.regs().r[7] = TReg24(0);
+			dsp.regs().m[6] = TReg24(0xffffff);
+			dsp.regs().m[7] = TReg24(0xffffff);
+
+			const auto sr = dsp.getSR().var;
+			dsp.setSR(sr & ~0x300);
+			dsp.setPC(0x100);
+
+			const auto start = dsp.getInstructionCounter();
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, c.tcsr);
+
+			for(uint32_t i = 0; i < 100000; ++i)
+				execStep();
+
+			// the timer clock is half the instruction clock here
+			const uint64_t periods = (dsp.getInstructionCounter() - start) / 2 / c.period;
+
+			// stop it and serve what it raised last, no later test may find it pending
+			dsp.memWritePeriph(MemArea_X, Timers::M_TCSR2, 0);
+			for(uint32_t i = 0; i < 64; ++i)
+				execStep();
+			dsp.setSR(sr);
+
+			const uint64_t compares = dsp.regs().r[7].var;
+			const uint64_t overflows = dsp.regs().r[6].var;
+
+			const uint64_t events = c.compares ? compares : overflows;
+			// one count less per period would be 6% more events for 17 counts, 3% for 33
+			verify(events + 2 >= periods && events <= periods + 2);
+
+			if(!c.compares)
+				verify(compares == 0);
+		}
+
+		timers.setTimerUpdateInterval(2048);
+	}
 
 	// Condition codes that both JIT back ends got wrong, all values captured from the reference
 	// simulator. Each case failed on at least one back end before the fixes and they disagreed with
@@ -8272,6 +10745,54 @@ namespace dsp56k
 				const auto xAfter = c.xAfter == ~0ull ? c.x : c.xAfter;
 				const auto yAfter = c.yAfter == ~0ull ? c.y : c.yAfter;
 				if(result != c.result || flags != c.ccr || x != xAfter || y != yAfter)
+					report(c.name, result, flags, c.result, c.ccr);
+			});
+		}
+
+		// ---- MACRI: D +/- #xxxx * S, then rounded like RND, with S, L and C untouched. Results from sim56300,
+		// including convergent rounding of an exact half in both directions.
+		struct MacriCase
+		{
+			const char* name;
+			TWord sr;
+			uint64_t a;
+			uint64_t b;
+			TWord x0;
+			TWord x1;
+			TWord y1;
+			TWord opA;
+			TWord opB;
+			bool resultInB;
+			uint64_t result;
+			TWord ccr;
+		};
+
+		static constexpr MacriCase macriCases[] =
+		{
+			{ "macri #$400000,x0,a", 0x000300, 0x00100000000000, 0x00000000000000, 0x400000, 0x000000, 0x000000, 0x0141c3, 0x400000, false, 0x00300000000000, 0x10 },
+			{ "macri -#$400000,y1,b rounds a half up to even", 0x000300, 0x00000000000000, 0x00000000800000, 0x000000, 0x000000, 0x123456, 0x0141ff, 0x400000, true, 0xfff6e5d6000000, 0x18 },
+			{ "macri #$7fffff,x1,a into the extension", 0x000300, 0x7f000000000000, 0x00000000000000, 0x000000, 0x7fffff, 0x000000, 0x0141e3, 0x7fffff, false, 0x7f7ffffe000000, 0x20 },
+			{ "macri rounds $000001800000 up to even", 0x000300, 0x00000001800000, 0x00000000000000, 0x000000, 0x000000, 0x000000, 0x0141c3, 0x000001, false, 0x00000002000000, 0x10 },
+			{ "macri rounds $000002800000 down to even", 0x000300, 0x00000002800000, 0x00000000000000, 0x000000, 0x000000, 0x000000, 0x0141c3, 0x000001, false, 0x00000002000000, 0x10 },
+			{ "macri keeps S, L and C", 0x0003ff, 0x00000000000000, 0x00000000000000, 0x000000, 0x000000, 0x000000, 0x0141c3, 0x000001, false, 0x00000000000000, 0xd5 },
+		};
+
+		for(const auto& c : macriCases)
+		{
+			runTest([&]()
+			{
+				dsp.setSR(c.sr);
+				dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(c.a)));
+				dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(c.b)));
+				dsp.x0(c.x0);
+				dsp.x1(c.x1);
+				dsp.y1(c.y1);
+				emit(c.opA, c.opB);
+			}, [&]()
+			{
+				const auto result = static_cast<uint64_t>(c.resultInB ? dsp.aluB().var : dsp.aluA().var);
+				const auto flags = ccr(dsp.getSR().var);
+				if(result != c.result || flags != c.ccr)
 					report(c.name, result, flags, c.result, c.ccr);
 			});
 		}

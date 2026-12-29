@@ -4,8 +4,9 @@
 # ./data/banks). NR2X_NAME: the build's name (beta tests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
+SDK="${MPC_SDK:-$PWD/vendor/mpc-plugin-builder-sdk}"
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
+[ -f "$SDK/VERSION" ] && [ "$(tr -d '\r\n' < "$SDK/VERSION")" = 1.1 ] || { echo "MPC_SDK must point to MPC Plugin SDK 1.1" >&2; exit 1; }
 ROMS="$(cd "${NR2X_ROMS:-data/roms}" && pwd)"
 python3 tools/gen_sdk_params.py >/dev/null
 # A project chunk saved by the released 0.1.0 build, made from that build's own code and your ROM (not committed: it holds a ROM sound).

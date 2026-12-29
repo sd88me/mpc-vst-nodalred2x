@@ -13,6 +13,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -20,8 +22,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <filesystem>
 #include <strings.h>
 #include <exception>
+#include <linux/futex.h>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -49,6 +53,7 @@ extern "C" {
 #include "n2xLib/n2xtypes.h"
 
 #include "nodalred2x_params.h"
+#include "nodalred2x_audio.h"
 
 namespace {
 
@@ -60,19 +65,12 @@ constexpr int kNumBytes = 66;                    // parameter bytes of a single
 constexpr int kFavSlots = 64;
 constexpr int kMaxBanks = 64;
 constexpr size_t kRomSize = 524288;
+static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free,
+              "Linux futexes require a lock-free 32-bit word");
+static_assert(kTargetFill <= kBoostFill && kBoostFill + kBlock <= kRingFrames,
+              "A refill must fit below either watermark");
 
 using Patch = std::array<uint8_t, kNumBytes>;
-
-FILE *g_log = nullptr;
-void xlog(const char *fmt, ...) {
-    if (!g_log) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
-}
 
 long long mono_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -133,19 +131,72 @@ struct Cmd {
     Patch patch{};
 };
 
+struct BounceEvent {
+    uint32_t frame;
+    Cmd cmd;
+};
+
+struct BounceTransport {
+    uint32_t frame = 0;
+    double ppq = -1.0, bpm = 0.0;
+    bool playing = false;
+};
+
+struct Bounce {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<bool> active{false}, resetNotes{false}, refillLive{false};
+    bool prepared = false;
+    unsigned generation = 0;
+    uint32_t until = 0, blockStart = 0;
+    double fraction = 0;
+    std::deque<BounceEvent> events;
+    std::deque<BounceTransport> transport;
+    uint32_t late = 0, dropped = 0, missing = 0;
+};
+
 struct Sound { std::string name; Patch p; };
 struct Bank { std::string name; std::vector<Sound> sounds; };
 
 struct Inst {
     std::string dir;
+    std::unique_ptr<FILE, decltype(&fclose)> log{nullptr, &fclose};
     std::thread th;
     std::atomic<bool> stop{false}, ready{false}, failed{false};
 
     std::vector<float> ring = std::vector<float>(kRingFrames * 2);     // float: a loud sound may pass full scale (no clipping here)
     std::atomic<uint32_t> wr{0}, rd{0};
+    std::atomic<uint32_t> refill_waiting{0};
     std::atomic<uint32_t> underruns{0};
     std::atomic<uint32_t> ring_min{0xffffffffu}, burst_max{0};
     std::atomic<int> emu_cpu{0};
+    Bounce bounce;
+
+    void wake_refill() {
+        if (refill_waiting.exchange(0, std::memory_order_acq_rel))
+            syscall(SYS_futex, &refill_waiting, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+
+    void wait_for_refill(uint32_t write, uint32_t target) {
+        // Arm before checking again. A consumer that already signalled publishes its
+        // read position through the exchange; a later signal clears the futex word.
+        refill_waiting.exchange(1, std::memory_order_acq_rel);
+        const uint32_t fill = write - rd.load(std::memory_order_acquire);
+        if (!stop.load(std::memory_order_acquire) && !bounce.active.load(std::memory_order_acquire) && fill >= target)
+            syscall(SYS_futex, &refill_waiting, FUTEX_WAIT_PRIVATE, 1, nullptr, nullptr, 0);
+        refill_waiting.exchange(0, std::memory_order_acq_rel);
+    }
+
+    void xlog(const char *fmt, ...) const {
+        FILE *file = log.get();
+        if (!file) return;
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(file, fmt, ap);
+        va_end(ap);
+        fputc('\n', file);
+        fflush(file);
+    }
 
     std::mutex qm;
     std::vector<Cmd> q;
@@ -153,6 +204,7 @@ struct Inst {
     std::atomic<uint8_t> raw[kNumBytes];                      // the current sound's parameter bytes, what the UI reads and writes
     std::atomic<int> multi[4];                                // lfo1_sync, lfo2_sync, bend_range, unison_detune
     std::atomic<int> bank{0}, preset{0}, page{0}, gain{70}, bank_page{0};
+    std::atomic<int> next_midi_bank{-1};
     std::atomic<uint32_t> load_gen{0}, rev{1};
     std::mutex sm;
     char status[96] = "Starting...";
@@ -163,6 +215,7 @@ struct Inst {
 
     std::mutex fm;
     int fav_count = 0, fav_current = -1;
+    unsigned fav_gen = 0;
     uint32_t fav_stamp = 0;
     char fav_name[kFavSlots][24] = {};
     Patch fav_patch[kFavSlots];
@@ -179,7 +232,15 @@ struct Inst {
         { std::lock_guard<std::mutex> l(sm); snprintf(status, sizeof status, "%s", s); }
         bump();
     }
-    void push(Cmd &&c) { std::lock_guard<std::mutex> l(qm); if (q.size() < 4096) q.push_back(std::move(c)); }
+    void push(Cmd &&c, const uint32_t *frame = nullptr) {
+        if (frame) { // Timed commands are published with the bounce mutex held.
+            if (bounce.events.size() < 4096) bounce.events.push_back({*frame, std::move(c)});
+            else ++bounce.dropped;
+            return;
+        }
+        std::lock_guard<std::mutex> lock(qm);
+        if (q.size() < 4096) q.push_back(std::move(c));
+    }
 };
 
 int bank_count(Inst *in) { return (int)in->banks.size(); }
@@ -273,25 +334,34 @@ bool parse_single(const std::vector<uint8_t> &m, Patch &p, std::string &name) {
 
 void scan_banks(Inst *in) {
     const std::string dir = in->dir + "/banks";
-    DIR *d = opendir(dir.c_str());
-    if (!d) return;
+    namespace fs = std::filesystem;
+    std::error_code error;
     std::vector<std::string> files;
-    while (struct dirent *e = readdir(d)) {
-        const std::string n = e->d_name;
-        if (n.size() > 4 && (!strcasecmp(n.c_str() + n.size() - 4, ".mid") || !strcasecmp(n.c_str() + n.size() - 4, ".syx"))) files.push_back(n);
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, error), end;
+         !error && it != end; it.increment(error)) {
+        if (it.depth() >= 4) it.disable_recursion_pending();
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error)) continue;
+        const std::string ext = it->path().extension().string();
+        if (!strcasecmp(ext.c_str(), ".mid") || !strcasecmp(ext.c_str(), ".syx"))
+            files.push_back(it->path().lexically_relative(dir).generic_string());
     }
-    closedir(d);
-    std::sort(files.begin(), files.end());
+    // Keep existing root-level bank numbers when a user adds subfolders.
+    std::sort(files.begin(), files.end(), [](const auto &a, const auto &b) {
+        const bool a_nested = a.find('/') != std::string::npos;
+        const bool b_nested = b.find('/') != std::string::npos;
+        return a_nested != b_nested ? !a_nested : a < b;
+    });
     for (const auto &n : files) {
         synthLib::SysexBufferList msgs;
-        if (!synthLib::MidiToSysex::extractSysexFromFile(msgs, dir + "/" + n)) { xlog("[banks] %s: no sysex", n.c_str()); continue; }
+        if (!synthLib::MidiToSysex::extractSysexFromFile(msgs, dir + "/" + n)) { in->xlog("[banks] %s: no sysex", n.c_str()); continue; }
         std::vector<Sound> singles;
         for (auto &m : msgs) {
             Sound s;
             std::string nm;
             if (parse_single(std::vector<uint8_t>(m.begin(), m.end()), s.p, nm)) { s.name = nm; singles.push_back(s); }
         }
-        xlog("[banks] %s: %zu messages, %zu singles", n.c_str(), msgs.size(), singles.size());
+        in->xlog("[banks] %s: %zu messages, %zu singles", n.c_str(), msgs.size(), singles.size());
         if (singles.empty()) continue;
         std::string stem = n.substr(0, n.size() - 4);
         /* names: the dumps carry none, so an optional "<file>.txt" beside the bank gives one per line, sound 1 first
@@ -314,11 +384,16 @@ void scan_banks(Inst *in) {
             in->banks.push_back(std::move(b));
         }
     }
-    xlog("[banks] %zu banks", in->banks.size());
+    in->xlog("[banks] %zu banks", in->banks.size());
 }
 
 /* ---- MIDI building */
-synthLib::SMidiEvent cc_event(int cc, int v) { return synthLib::SMidiEvent(synthLib::MidiEventSource::Host, 0xb0, (uint8_t)cc, (uint8_t)(v & 0x7f)); }
+synthLib::SMidiEvent cc_event(int cc, int v) {
+    // MPC controls edit part A directly, independently of incoming MIDI channel routing.
+    synthLib::SMidiEvent event(synthLib::MidiEventSource::Editor, 0xb0, (uint8_t)cc, (uint8_t)(v & 0x7f));
+    n2x::State::createPartCC(0, event);
+    return event;
+}
 
 synthLib::SMidiEvent single_dump_event(const Patch &p) {
     n2x::State::SingleDump sd;
@@ -388,10 +463,11 @@ std::vector<uint8_t> find_rom(const std::string &dir, std::string &name) {
 }
 
 /* the device's threads, each on a core of its own (threads that hand work to each other must not queue behind one another):
- * DSP A, DSP B and the 68331 on the first three fast cores, our own emulator thread beside the lightest of them. NR_NOSPREAD=1 skips it. */
-void spread_threads() {
+ * DSP A, DSP B and the 68331 on the first three fast cores, our own emulator thread beside the lightest of them.
+ * Leave scheduling within the inherited worker mask by default. Fixed destinations put every instance's DSPs on the same cores. */
+void spread_threads(const Inst& in) {
     const auto fast = fastcores::usable();
-    if (fast.size() < 3 || getenv("NR_NOSPREAD")) return;
+    if (!getenv("NR_SPREAD") || getenv("NR_NOSPREAD") || fast.size() < 3) return;
     DIR *d = opendir("/proc/self/task");
     if (!d) return;
     while (struct dirent *e = readdir(d)) {
@@ -411,7 +487,7 @@ void spread_threads() {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(core, &set);
-        if (sched_setaffinity((pid_t)atoi(e->d_name), sizeof set, &set) == 0) xlog("[emu] %s -> core %d", comm, core);
+        if (sched_setaffinity((pid_t)atoi(e->d_name), sizeof set, &set) == 0) in.xlog("[emu] %s -> core %d", comm, core);
     }
     closedir(d);
 }
@@ -447,10 +523,10 @@ void emu_main(Inst *in) {
         snprintf(b, sizeof b, "Nord Lead start failed: %.60s", e.what());
         in->set_status(b);
         in->failed = true;
-        xlog("[emu] %s", b);
+        in->xlog("[emu] %s", b);
         return;
     }
-    xlog("[emu] device up in %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    in->xlog("[emu] device up in %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
     std::vector<float> zero(512, 0.0f), spare(512 * 12, 0.0f);
     float outl[512], outr[512];
@@ -462,8 +538,6 @@ void emu_main(Inst *in) {
     outputs[1] = outr;
 
     bool dirty[kNumBytes] = {}, dump_dirty = false, multi_dirty = true;
-    long last_ticks = 0;
-    auto last_t = std::chrono::steady_clock::now();
     uint32_t block_no = 0;
     long long boost_until = 0;
 
@@ -475,26 +549,44 @@ void emu_main(Inst *in) {
         plugin->addMidiEvent(single_dump_event(p));
     };
 
-    auto produce = [&]() {
+    auto publish_audio = [&]() {
+        const float g = in->gain.load() / 100.0f;
+        uint32_t w = in->wr.load(std::memory_order_relaxed);
+        for (int i = 0; i < kBlock; i++, w++) {
+            in->ring[(w & (kRingFrames - 1)) * 2] = std::max(-8.0f, std::min(8.0f, outl[i] * g));
+            in->ring[(w & (kRingFrames - 1)) * 2 + 1] = std::max(-8.0f, std::min(8.0f, outr[i] * g));
+        }
+        in->wr.store(w, std::memory_order_release);
+    };
+
+    auto produce = [&](bool live = true, const std::vector<BounceEvent>* timed = nullptr,
+                       const BounceTransport* position = nullptr, bool resetNotes = false) {
+        const uint32_t write = in->wr.load(std::memory_order_relaxed);
         std::vector<Cmd> cmds;
         { std::lock_guard<std::mutex> l(in->qm); cmds.swap(in->q); }
         for (auto &c : cmds) if (c.type == C_LOAD) { boost_until = mono_ms() + 400; break; }
-        for (auto &c : cmds) {
+        auto command = [&](const Cmd& c, uint32_t offset) {
             switch (c.type) {
-            case C_MIDI:
-                plugin->addMidiEvent(synthLib::SMidiEvent(synthLib::MidiEventSource::Host, c.m[0], c.m[1], c.m[2]));
+            case C_MIDI: {
+                synthLib::SMidiEvent msg(synthLib::MidiEventSource::Host, c.m[0], c.m[1], c.m[2]);
+                msg.offset = offset;
+                plugin->addMidiEvent(msg);
                 break;
+            }
             case C_PARAM:
                 if (c.a >= 0 && c.a < kNumBytes) dirty[c.a] = true;
                 break;
             case C_MULTI:
                 multi_dirty = true;
                 break;
-            case C_LOAD:
+            case C_LOAD: {
                 memset(dirty, 0, sizeof dirty);
                 dump_dirty = false;
-                plugin->addMidiEvent(single_dump_event(c.patch));
+                auto msg = single_dump_event(c.patch);
+                msg.offset = offset;
+                plugin->addMidiEvent(msg);
                 break;
+            }
             case C_PANIC:
                 for (uint8_t ch = 0; ch < 16; ch++) {
                     plugin->addMidiEvent(synthLib::SMidiEvent(synthLib::MidiEventSource::Host, (uint8_t)(0xb0 | ch), 123, 0));
@@ -502,7 +594,16 @@ void emu_main(Inst *in) {
                 }
                 break;
             }
+        };
+        for (const auto& c : cmds) command(c, 0);
+        if (resetNotes) {
+            plugin->addMidiEvent(cc_event(64, 0));
+            plugin->addMidiEvent(cc_event(123, 0));
+            plugin->addMidiEvent(cc_event(120, 0));
         }
+        if (timed)
+            for (const auto& e : *timed)
+                command(e.cmd, std::max(0, static_cast<int32_t>(e.frame - write)));
         if (multi_dirty) {
             multi_dirty = false;
             send_all();
@@ -527,49 +628,98 @@ void emu_main(Inst *in) {
             plugin->addMidiEvent(single_dump_event(current_patch(in)));
         }
         {
-            const double bpm = in->host_bpm.load(), ppq = in->host_ppq.load();
-            const uint32_t ahead = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_relaxed);
+            const double bpm = position ? position->bpm : in->host_bpm.load();
+            const double ppq = position ? position->ppq : in->host_ppq.load();
+            const auto ahead = position ? static_cast<int32_t>(write - position->frame)
+                : static_cast<int32_t>(write - in->rd.load(std::memory_order_relaxed));
             const bool sync = bpm > 0.0 && ppq >= 0.0 && in->ready;
             const double my_ppq = sync ? ppq + ahead * bpm / 60.0 / kRate : 0.0;
-            plugin->process(inputs, outputs, kBlock, sync ? (float)bpm : 0.0f, (float)my_ppq, sync && in->host_playing.load(), sync);
+            const bool playing = position ? position->playing : in->host_playing.load();
+            plugin->process(inputs, outputs, kBlock, sync ? (float)bpm : 0.0f,
+                live ? static_cast<float>(my_ppq) : my_ppq, sync && playing, sync);
         }
         block_no++;
         std::vector<synthLib::SMidiEvent> midiOut;
         plugin->getMidiOut(midiOut);                         // nothing is read back: the engine holds the sound
 
-        const float g = in->gain.load() / 100.0f;
-        uint32_t w = in->wr.load(std::memory_order_relaxed);
-        for (int i = 0; i < kBlock; i++) {
-            in->ring[(w & (kRingFrames - 1)) * 2] = std::max(-8.0f, std::min(8.0f, outl[i] * g));
-            in->ring[(w & (kRingFrames - 1)) * 2 + 1] = std::max(-8.0f, std::min(8.0f, outr[i] * g));
-            w++;
-        }
-        in->wr.store(w, std::memory_order_release);
+        if (live) publish_audio();
     };
 
     in->set_status("Warming up...");
     send_all();
-    spread_threads();
+    spread_threads(*in);
     multi_dirty = false;
     for (int i = 0; i < kTargetFill / kBlock + 2 && !in->stop; i++) produce();
     in->ready = true;
     in->set_status("Ready - ROM loaded");
-    xlog("[emu] ready after %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    in->xlog("[emu] ready after %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
     static const bool bench = getenv("NR_BENCH") != nullptr;
+    const long ticksPerSecond = sysconf(_SC_CLK_TCK);
+    long last_ticks = emu_thread_ticks(-1);
+    auto last_t = std::chrono::steady_clock::now();
     long long rep_ms = mono_ms();
     long slow_us = 0;
     uint32_t rep_drops = in->underruns.load();
+    auto& bounce = in->bounce;
+    std::vector<BounceEvent> timed;
+    BounceTransport position;
     while (!in->stop) {
-        const uint32_t fill = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_acquire);
-        if (bench) in->rd.store(in->wr.load());
+        if (bounce.active.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(bounce.mutex);
+            if (!bounce.active) continue;
+            const auto generation = bounce.generation;
+            if (!bounce.prepared) {
+                lock.unlock();
+                position = {};
+                // Allow the firmware to finish a pending patch and release live notes before the take's clock.
+                for (int offset = 0; offset < kRate / 10 && !in->stop && bounce.active; offset += kBlock)
+                    produce(false, nullptr, &position, offset == 0);
+                lock.lock();
+                if (!bounce.active || bounce.generation != generation) continue;
+                bounce.prepared = true;
+                bounce.changed.notify_all();
+            }
+            bounce.changed.wait(lock, [&] {
+                return in->stop || !bounce.active || bounce.generation != generation ||
+                    static_cast<int32_t>(bounce.until - in->wr.load(std::memory_order_relaxed)) > 0;
+            });
+            if (in->stop || !bounce.active || bounce.generation != generation) continue;
+            const uint32_t start = in->wr.load(std::memory_order_relaxed);
+            timed.clear();
+            while (!bounce.events.empty() && static_cast<int32_t>(bounce.events.front().frame - start) < kBlock) {
+                if (static_cast<int32_t>(bounce.events.front().frame - start) < 0) ++bounce.late;
+                timed.push_back(std::move(bounce.events.front()));
+                bounce.events.pop_front();
+            }
+            while (!bounce.transport.empty() && static_cast<int32_t>(bounce.transport.front().frame - start) <= 0) {
+                position = bounce.transport.front();
+                bounce.transport.pop_front();
+            }
+            lock.unlock();
+            produce(false, &timed, &position);
+            lock.lock();
+            if (bounce.active && bounce.generation == generation) publish_audio();
+            bounce.changed.notify_all();
+            continue;
+        }
+        const uint32_t write = in->wr.load(std::memory_order_relaxed);
+        const uint32_t fill = write - in->rd.load(std::memory_order_acquire);
+        if (bench) in->rd.store(write);
         const uint32_t target = mono_ms() < boost_until ? (uint32_t)kBoostFill : (uint32_t)kTargetFill;
-        if (!bench && (fill >= target || fill + kBlock > (uint32_t)kRingFrames)) {
-            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        if (!bench && fill >= target) {
+            in->wait_for_refill(write, target);
             continue;
         }
         const auto c0 = std::chrono::steady_clock::now();
-        produce();
+        const bool reset = bounce.resetNotes.load(std::memory_order_relaxed) && bounce.resetNotes.exchange(false);
+        produce(true, nullptr, nullptr, reset);
+        if (bounce.refillLive.load(std::memory_order_relaxed) &&
+            in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_acquire) >= kTargetFill) {
+            std::lock_guard<std::mutex> lock(bounce.mutex);
+            bounce.refillLive.store(false, std::memory_order_relaxed);
+            bounce.changed.notify_all();
+        }
         const long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - c0).count();
         if (us > slow_us) slow_us = us;
         if (mono_ms() - rep_ms >= 5000) {           // one line per 5 s into journalctl -u acvs when dropouts rise (EMULATOR_PORTS.md section 4)
@@ -584,62 +734,108 @@ void emu_main(Inst *in) {
             const auto now = std::chrono::steady_clock::now();
             const long tk = emu_thread_ticks(-1);
             const double dt = std::chrono::duration<double>(now - last_t).count();
-            if (dt > 0.1) in->emu_cpu = (int)((tk - last_ticks) / 100.0 / dt * 100.0);
-            if (bench) xlog("[bench] %.2fx real time, emu cpu %d%%", 690.0 * kBlock / kRate / dt, in->emu_cpu.load());
+            if (dt > 0.1 && ticksPerSecond > 0) {
+                // Removing a worker also removes its cumulative ticks from the process sum.
+                const long elapsedTicks = std::max(0L, tk - last_ticks);
+                in->emu_cpu = static_cast<int>(100.0 * elapsedTicks / ticksPerSecond / dt);
+            }
+            if (bench) in->xlog("[bench] %.2fx real time, emu cpu %d%%", 690.0 * kBlock / kRate / dt, in->emu_cpu.load());
             last_ticks = tk;
             last_t = now;
         }
     }
-    xlog("[emu] stopping");
+    in->xlog("[emu] stopping");
     plugin.reset();
     dev.reset();
 }
 
 /* ------------------------------------------------------------------ favourites: "NRFAV1\n\0", then 24 name bytes + 66 parameter bytes each */
-const char kFavMagic[8] = {'N', 'R', 'F', 'A', 'V', '1', '\n', 0};
+const char kFavMagic[8] = {'N', 'R', 'F', 'A', 'V', '2', '\n', 0};
+// Version 1 records were contiguous. Version 2 keeps the record index and uses an empty name for a vacant slot.
+int fav_first_free(const Inst *in) {
+    for (int i = 0; i < kFavSlots; ++i) if (!in->fav_name[i][0]) return i;
+    return kFavSlots;
+}
+bool fav_used(const Inst *in, int i) {
+    return i >= 0 && i < kFavSlots && in->fav_name[i][0];
+}
+
 std::string fav_path(Inst *in) { return in->dir + "/favourites.dat"; }
 
 void fav_load(Inst *in) {
     std::lock_guard<std::mutex> l(in->fm);
-    in->fav_count = 0;
     FILE *f = fopen(fav_path(in).c_str(), "rb");
     if (!f) return;
     char magic[8];
-    if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, kFavMagic, 8)) {
-        while (in->fav_count < kFavSlots && fread(in->fav_name[in->fav_count], 1, 24, f) == 24 &&
-               fread(in->fav_patch[in->fav_count].data(), 1, kNumBytes, f) == (size_t)kNumBytes) {
-            in->fav_name[in->fav_count][23] = 0;
-            in->fav_count++;
+    if (fread(magic, 1, sizeof magic, f) == sizeof magic) {
+        const bool legacy = magic[5] == '1';
+        if (legacy) magic[5] = '2';
+        if (!memcmp(magic, kFavMagic, sizeof magic)) {
+            for (int i = 0; i < kFavSlots; ++i) {
+                char name[24];
+                if (fread(name, 1, sizeof name, f) != sizeof name ||
+                    fread(in->fav_patch[i].data(), 1, kNumBytes, f) != kNumBytes) break;
+                name[23] = 0;
+                if (!name[0] && legacy) snprintf(name, sizeof name, "Favourite %d", i + 1);
+                if (!name[0]) continue;
+                memcpy(in->fav_name[i], name, sizeof name);
+                ++in->fav_count;
+            }
         }
     }
     fclose(f);
+    ++in->fav_gen;
 }
 
 bool fav_write(Inst *in) {            // under fm
     const std::string path = fav_path(in), tmp = path + ".tmp";
     FILE *f = fopen(tmp.c_str(), "wb");
     if (!f) return false;
-    bool ok = fwrite(kFavMagic, 1, 8, f) == 8;
-    for (int i = 0; ok && i < in->fav_count; i++)
-        ok = fwrite(in->fav_name[i], 1, 24, f) == 24 && fwrite(in->fav_patch[i].data(), 1, kNumBytes, f) == (size_t)kNumBytes;
+    bool ok = fwrite(kFavMagic, 1, sizeof kFavMagic, f) == sizeof kFavMagic;
+    int end = kFavSlots;
+    while (end > 0 && !fav_used(in, end - 1)) --end;
+    const unsigned char empty[kNumBytes] = {};
+    for (int i = 0; ok && i < end; ++i) {
+        const void *data = fav_used(in, i) ? static_cast<const void *>(in->fav_patch[i].data()) : empty;
+        ok = fwrite(in->fav_name[i], 1, 24, f) == 24 && fwrite(data, 1, kNumBytes, f) == kNumBytes;
+    }
     ok = (fclose(f) == 0) && ok;
-    return ok && rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) return false;
+    ++in->fav_gen;
+    return true;
 }
 
 std::string sound_name(Inst *in, int b, int p);
+
+void fav_store(Inst *in, const Patch &data, const char *name, bool rename_existing) {
+    // Caller holds fm. Keep a recalled legacy duplicate in its original slot.
+    const auto matches = [&](int i) { return fav_used(in, i) && (in->fav_patch[i] == data); };
+    int slot = in->fav_stamp == in->load_gen && matches(in->fav_current) ? in->fav_current : -1;
+    for (int i = 0; slot < 0 && i < kFavSlots; ++i) if (matches(i)) slot = i;
+    const bool adding = slot < 0;
+    if (!adding && !rename_existing) return;
+    if (adding) slot = fav_first_free(in);
+    if (slot == kFavSlots) return;
+
+    char previous[24];
+    memcpy(previous, in->fav_name[slot], sizeof previous);
+    memset(in->fav_name[slot], 0, sizeof previous);
+    snprintf(in->fav_name[slot], sizeof previous, "%s", name && *name ? name : "Favourite");
+    if (adding) in->fav_patch[slot] = data;
+    if (!fav_write(in)) {
+        memcpy(in->fav_name[slot], previous, sizeof previous);
+        return;
+    }
+    if (adding) ++in->fav_count;
+    in->fav_current = slot;
+    in->fav_stamp = in->load_gen;
+}
 
 void fav_save(Inst *in) {
     const Patch d = current_patch(in);
     std::string nm = sound_name(in, in->bank, in->preset);
     std::lock_guard<std::mutex> l(in->fm);
-    if (in->fav_count >= kFavSlots) return;
-    for (int i = 0; i < in->fav_count; i++) if (in->fav_patch[i] == d) return;
-    const int i = in->fav_count;
-    snprintf(in->fav_name[i], 24, "%s", nm.empty() ? "Favourite" : nm.c_str());
-    in->fav_patch[i] = d;
-    in->fav_count++;
-    if (!fav_write(in)) in->fav_count--;
-    else { in->fav_current = i; in->fav_stamp = in->load_gen; }
+    fav_store(in, d, nm.c_str(), false);
 }
 
 /* +FAV with the naming keyboard: fav_begin keeps the sound as it is now, fav_save_as stores it under the typed name */
@@ -651,45 +847,42 @@ void fav_begin(Inst *in) {
 }
 
 void fav_save_as(Inst *in, const char *name) {
-    const Patch cur = current_patch(in);
+    const Patch current = current_patch(in);
     std::lock_guard<std::mutex> l(in->fm);
-    const Patch d = in->fav_pend_ok ? in->fav_pend : cur;
+    const Patch data = in->fav_pend_ok ? in->fav_pend : current;
     in->fav_pend_ok = false;
-    if (in->fav_count >= kFavSlots) return;
-    char nm[24];
-    snprintf(nm, sizeof nm, "%s", name && *name ? name : "Favourite");
-    for (int i = 0; i < in->fav_count; i++) if (in->fav_patch[i] == d && !strcmp(in->fav_name[i], nm)) return;
-    const int i = in->fav_count;
-    memcpy(in->fav_name[i], nm, sizeof nm);
-    in->fav_patch[i] = d;
-    in->fav_count++;
-    if (!fav_write(in)) in->fav_count--;
-    else { in->fav_current = i; in->fav_stamp = in->load_gen; }
+    fav_store(in, data, name, true);
 }
 
-void fav_delete(Inst *in) {           // only the favourite that is the current sound
+void fav_delete(Inst *in) {
     std::lock_guard<std::mutex> l(in->fm);
-    const int d = in->fav_current;
-    if (d < 0 || d >= in->fav_count || in->fav_stamp != in->load_gen) return;
-    for (int i = d; i + 1 < in->fav_count; i++) { memcpy(in->fav_name[i], in->fav_name[i + 1], 24); in->fav_patch[i] = in->fav_patch[i + 1]; }
-    in->fav_count--;
-    fav_write(in);
+    const int slot = in->fav_current;
+    if (!fav_used(in, slot) || in->fav_stamp != in->load_gen) return;
+    char previous[24];
+    memcpy(previous, in->fav_name[slot], sizeof previous);
+    memset(in->fav_name[slot], 0, sizeof previous);
+    if (!fav_write(in)) {
+        memcpy(in->fav_name[slot], previous, sizeof previous);
+        return;
+    }
+    --in->fav_count;
     in->fav_current = -1;
 }
 
-void load_patch(Inst *in, const Patch &p, int bank, int prog) {
+void load_patch(Inst *in, const Patch &p, int bank, int prog, const uint32_t *frame = nullptr) {
     apply_loaded(in, p, bank, prog);
     Cmd c;
     c.type = C_LOAD;
     c.patch = p;
-    in->push(std::move(c));
+    in->push(std::move(c), frame);
     in->load_gen++;
 }
 
-void fav_pick(Inst *in, int idx) {
+void fav_pick(Inst *in, int idx, bool occupiedOnly = false) {
     std::lock_guard<std::mutex> l(in->fm);
     if (idx < 0 || idx >= kFavSlots) return;
-    if (idx < in->fav_count) load_patch(in, in->fav_patch[idx], -1, 0);
+    if (occupiedOnly && !fav_used(in, idx)) return;
+    if (fav_used(in, idx)) load_patch(in, in->fav_patch[idx], -1, 0);
     in->fav_current = idx;            // an empty slot shows as picked, nothing loads
     in->fav_stamp = in->load_gen;
     in->bump();
@@ -704,8 +897,10 @@ std::string sound_name(Inst *in, int b, int p) {
 /* ------------------------------------------------------------------ the engine interface */
 
 void *eng_create(const char *dir) {
-    if (!g_log) g_log = fopen(getenv("NR_LOG") ? getenv("NR_LOG") : "/tmp/nodalred2x.log", "a");
-    Inst *in = new Inst();
+    auto instance = std::make_unique<Inst>();
+    auto *in = instance.get();
+    const char *logPath = getenv("NR_LOG");
+    in->log.reset(fopen(logPath ? logPath : "/tmp/nodalred2x.log", "a"));
     in->dir = dir ? dir : "";
     const Patch def = default_patch();
     for (int i = 0; i < kNumBytes; i++) in->raw[i].store(def[i]);
@@ -717,18 +912,23 @@ void *eng_create(const char *dir) {
     fav_load(in);
     scan_banks(in);
     in->th = std::thread(emu_main, in);
-    return in;
+    return instance.release();
 }
 
 void eng_destroy(void *p) {
     Inst *in = (Inst *)p;
     if (!in) return;
-    in->stop = true;
+    {
+        std::lock_guard<std::mutex> lock(in->bounce.mutex);
+        in->stop = true;
+        in->bounce.changed.notify_all();
+    }
+    in->wake_refill();
     if (in->th.joinable()) in->th.join();
     delete in;
 }
 
-void select_sound(Inst *in, int bank, int prog) {
+void select_sound(Inst *in, int bank, int prog, const uint32_t *frame = nullptr) {
     if (in->failed) { bank = clampi(bank, 0, kMaxBanks - 1); prog = clampi(prog, 0, 127); }       // no ROM: keep what was asked
     else {
         bank = clampi(bank, 0, bank_count(in) - 1);
@@ -738,17 +938,27 @@ void select_sound(Inst *in, int bank, int prog) {
     in->bank = bank;
     in->preset = prog;
     in->page = prog / NR_PATCH_TILES;
-    if (bank_size(in, bank) > 0) load_patch(in, in->banks[bank].sounds[prog].p, bank, prog);
+    if (bank_size(in, bank) > 0) load_patch(in, in->banks[bank].sounds[prog].p, bank, prog, frame);
     in->bump();
 }
 
-void eng_midi(void *p, const uint8_t *msg, int len) {
-    Inst *in = (Inst *)p;
+void queue_midi(Inst *in, const uint8_t *msg, int len, const uint32_t *frame) {
     if (!in || len < 1 || len > 3 || msg[0] < 0x80 || msg[0] >= 0xf0) return;
     const uint8_t st = msg[0] & 0xf0;
-    if (st == 0xc0 && len >= 2) { if (msg[1] < bank_size(in, in->bank)) select_sound(in, in->bank, msg[1]); return; }
-    if (st == 0xb0 && len >= 3 && (msg[1] == 0 || msg[1] == 32)) {     // bank select: takes effect with the next program change
-        if (msg[1] == 0 && msg[2] < bank_count(in)) in->bank = msg[2];
+    if (st == 0xc0 && len >= 2) {
+        const int pending = in->next_midi_bank.load();
+        const int bank = pending >= 0 ? pending : in->bank.load();
+        if (msg[1] < bank_size(in, bank)) {
+            if (pending >= 0) {
+                int expected = pending;
+                in->next_midi_bank.compare_exchange_strong(expected, -1);
+            }
+            select_sound(in, bank, msg[1], frame);
+        }
+        return;
+    }
+    if (st == 0xb0 && len >= 3 && (msg[1] == 0 || msg[1] == 32)) {
+        if (msg[1] == 0 && msg[2] < bank_count(in)) in->next_midi_bank = msg[2];
         return;
     }
     Cmd c;
@@ -756,7 +966,11 @@ void eng_midi(void *p, const uint8_t *msg, int len) {
     c.m[0] = st;                                // part A listens on channel 1
     c.m[1] = len > 1 ? msg[1] : 0;
     c.m[2] = len > 2 ? msg[2] : 0;
-    in->push(std::move(c));
+    in->push(std::move(c), frame);
+}
+
+void eng_midi(void *p, const uint8_t *msg, int len) {
+    queue_midi(static_cast<Inst*>(p), msg, len, nullptr);
 }
 
 int slot_key(const char *key, const char *prefix, int max, bool *on) {
@@ -774,6 +988,7 @@ int pages(Inst *in) { return std::max(1, (bank_size(in, in->bank) + NR_PATCH_TIL
 int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 
 void restore_state(Inst *in, const char *s) {
+    in->next_midi_bank = -1;
     auto num = [&](const char *k, int def) {
         const char *q = strstr(s, k);
         return q ? atoi(q + strlen(k)) : def;
@@ -861,13 +1076,27 @@ void eng_set(void *p, const char *key, const char *val) {
         return;
     }
     if (!strcmp(key, "all_notes_off")) { if (press) { Cmd c; c.type = C_PANIC; in->push(std::move(c)); } return; }
-    if (!strcmp(key, "init_patch")) { if (press) select_sound(in, in->bank, in->preset); return; }      // reload the stored sound
+    if (!strcmp(key, "init_sound")) { if (press) select_sound(in, 0, 0); return; }
+    if (!strcmp(key, "init_patch")) {
+        if (press) {
+            int favourite = -1;
+            {
+                std::lock_guard<std::mutex> l(in->fm);
+                if (in->fav_stamp == in->load_gen && fav_used(in, in->fav_current))
+                    favourite = in->fav_current;
+            }
+            if (favourite >= 0) fav_pick(in, favourite);
+            else select_sound(in, in->bank, in->preset);
+        }
+        return;
+    }
     if (!strcmp(key, "fav_save")) { if (press) { fav_save(in); in->bump(); } return; }
     if (!strcmp(key, "fav_begin")) { if (press) fav_begin(in); return; }
     if (!strcmp(key, "fav_save_as")) { fav_save_as(in, val); in->bump(); return; }
     if (!strcmp(key, "random_patch")) { if (press) random_patch(in); return; }
     if (!strcmp(key, "fav_delete")) { if (press) { fav_delete(in); in->bump(); } return; }
     if (!strcmp(key, "favourite")) { fav_pick(in, atoi(val)); return; }
+    if (!strcmp(key, "pad_favourite")) { fav_pick(in, atoi(val), true); return; }
     if (!strcmp(key, "gain")) { in->gain = clampi(atoi(val), 10, 400); return; }
     if (!strcmp(key, "state")) { restore_state(in, val); return; }
     for (int i = 0; i < NR_NUM_MULTI; i++)
@@ -935,27 +1164,28 @@ int eng_get(void *p, const char *key, char *buf, int n) {
     if (!strcmp(key, "favourite")) {      // the picked favourite while it is the sound, else the first empty slot
         std::lock_guard<std::mutex> l(in->fm);
         const bool cur = in->fav_current >= 0 && in->fav_stamp == in->load_gen;
-        return put(buf, n, "%d", cur ? in->fav_current : std::min(in->fav_count, kFavSlots - 1));
+        return put(buf, n, "%d", cur ? in->fav_current : std::min(fav_first_free(in), kFavSlots - 1));
     }
     if (!strncmp(key, "favourite:", 10)) {
         in->fav_list_ms = mono_ms();
         std::lock_guard<std::mutex> l(in->fm);
         const int i = atoi(key + 10);
-        return put(buf, n, "%s", i >= 0 && i < in->fav_count ? in->fav_name[i] : "-");
+        return put(buf, n, "%s", fav_used(in, i) ? in->fav_name[i] : "-");
     }
     if (!strcmp(key, "bank_count")) return put(buf, n, "%d", bank_count(in));
     if (!strcmp(key, "ready")) return put(buf, n, "%d", in->ready.load() ? 1 : 0);
+    if (!strcmp(key, "fav_gen")) { std::lock_guard<std::mutex> l(in->fm); return put(buf, n, "%u", in->fav_gen); }
     if (!strcmp(key, "fav_count")) { std::lock_guard<std::mutex> l(in->fm); return put(buf, n, "%d", in->fav_count); }
     if (!strncmp(key, "fav_name:", 9)) {      // the PRESET menu's names (unlike "favourite:<n>" this does not hold the CPU readout)
         std::lock_guard<std::mutex> l(in->fm);
         const int i = atoi(key + 9);
-        return put(buf, n, "%s", i >= 0 && i < in->fav_count ? in->fav_name[i] : "");
+        return put(buf, n, "%s", fav_used(in, i) ? in->fav_name[i] : "");
     }
     if (!strcmp(key, "sound_name")) {         // the name the naming keyboard starts from: the picked favourite's, else the sound's
         std::string nm;
         {
             std::lock_guard<std::mutex> l(in->fm);
-            if (in->fav_current >= 0 && in->fav_current < in->fav_count && in->fav_stamp == in->load_gen) nm = in->fav_name[in->fav_current];
+            if (fav_used(in, in->fav_current) && in->fav_stamp == in->load_gen) nm = in->fav_name[in->fav_current];
         }
         if (nm.empty()) { std::lock_guard<std::mutex> l(in->sm); nm = sound_name(in, in->bank, in->preset); }
         return put(buf, n, "%s", nm.c_str());
@@ -998,6 +1228,7 @@ void render_float(Inst *in, float *out, int frames) {
         out[i * 2 + 1] = in->ring[(r & (kRingFrames - 1)) * 2 + 1];
     }
     in->rd.store(r, std::memory_order_release);
+    if (got > 0) in->wake_refill();
     if (got < frames) {
         memset(out + got * 2, 0, (size_t)(frames - got) * 2 * sizeof(float));
         in->underruns.fetch_add(1, std::memory_order_relaxed);
@@ -1030,3 +1261,105 @@ const mpc_engine_t engine = {eng_create, eng_destroy, eng_midi, eng_set, eng_get
 
 extern "C" const mpc_engine_t *mpc_engine(void) { return &engine; }
 extern "C" void nodalred2x_render_float(void *p, float *out, int frames) { render_float((Inst *)p, out, frames); }
+
+extern "C" bool nodalred2x_begin_bounce(void* p) {
+    auto* in = static_cast<Inst*>(p);
+    if (!in->ready.load(std::memory_order_acquire)) return false;
+    auto& bounce = in->bounce;
+    std::unique_lock<std::mutex> lock(bounce.mutex);
+    const auto generation = ++bounce.generation;
+    bounce.prepared = false;
+    bounce.late = bounce.dropped = bounce.missing = 0;
+    bounce.events.clear();
+    bounce.transport.clear();
+    bounce.until = in->wr.load(std::memory_order_relaxed);
+    bounce.active.store(true, std::memory_order_release);
+    in->wake_refill();
+    bounce.changed.notify_all();
+    const bool ready = bounce.changed.wait_for(lock, std::chrono::seconds(2), [&] {
+        return in->stop || !bounce.active || bounce.generation != generation || bounce.prepared;
+    }) && bounce.active && bounce.generation == generation && bounce.prepared && !in->stop;
+    if (ready) {
+        bounce.until = in->wr.load(std::memory_order_acquire);
+        in->rd.store(bounce.until, std::memory_order_release);
+    }
+    return ready;
+}
+
+extern "C" bool nodalred2x_end_bounce(void* p, bool refillLive) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    if (!bounce.active.load(std::memory_order_acquire)) return true;
+    std::unique_lock<std::mutex> lock(bounce.mutex, std::defer_lock);
+    if (refillLive) lock.lock();
+    else if (!lock.try_lock()) return false;
+    if (!bounce.active) return true;
+    bounce.events.clear();
+    bounce.transport.clear();
+    in->next_midi_bank.store(-1);
+    eng_song_pos(in, -1.0, 0.0, 0, 0);
+    in->rd.store(in->wr.load(std::memory_order_acquire), std::memory_order_release);
+    bounce.resetNotes.store(true, std::memory_order_relaxed);
+    bounce.refillLive.store(refillLive, std::memory_order_relaxed);
+    bounce.active.store(false, std::memory_order_release);
+    bounce.changed.notify_all();
+    in->wake_refill();
+#ifdef NR2X_HOST_TRACE
+    if (refillLive)
+        std::fprintf(stderr, "NR2X bounce %p late=%u dropped=%u missing=%u\n",
+            p, bounce.late, bounce.dropped, bounce.missing);
+#endif
+    if (refillLive) {
+        bounce.changed.wait_for(lock, std::chrono::milliseconds(100), [&] {
+            return !bounce.refillLive || in->stop;
+        });
+        bounce.refillLive.store(false, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+extern "C" void nodalred2x_bounce_transport(void* p, double offset, double ppq, double bpm, bool playing) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    std::lock_guard<std::mutex> lock(bounce.mutex);
+    if (!bounce.active) return;
+    const auto whole = static_cast<int32_t>(std::floor(offset));
+    // Leave room for the previous production block and source interpolation to have read ahead.
+    bounce.blockStart = in->rd.load(std::memory_order_relaxed) + kTargetFill + whole;
+    bounce.fraction = offset - whole;
+    if (bounce.transport.size() < 4096)
+        bounce.transport.push_back({bounce.blockStart, ppq, bpm, playing});
+}
+
+extern "C" void nodalred2x_bounce_midi(void* p, const uint8_t* data, int size, double offset) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    std::lock_guard<std::mutex> lock(bounce.mutex);
+    if (!bounce.active) return;
+    const uint32_t frame = bounce.blockStart + static_cast<uint32_t>(std::llround(bounce.fraction + offset));
+    queue_midi(in, data, size, &frame);
+}
+
+extern "C" bool nodalred2x_render_bounce(void* p, float* out, int frames) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    std::unique_lock<std::mutex> lock(bounce.mutex);
+    const auto generation = bounce.generation;
+    bounce.until = in->rd.load(std::memory_order_relaxed) + frames;
+    bounce.changed.notify_all();
+    const bool ready = bounce.changed.wait_for(lock, std::chrono::seconds(1), [&] {
+        return in->stop || !bounce.active || bounce.generation != generation ||
+            static_cast<int32_t>(in->wr.load(std::memory_order_acquire) - bounce.until) >= 0;
+    }) && bounce.active && bounce.generation == generation && !in->stop;
+    if (ready) render_float(in, out, frames);
+    else {
+        bounce.missing += frames;
+        std::fill_n(out, frames * 2, 0.0f);
+    }
+    return ready;
+}
+#ifdef NR2X_HOST_TRACE
+extern "C" unsigned nodalred2x_underruns(void* p) {
+    return static_cast<Inst*>(p)->underruns.load(std::memory_order_relaxed);
+}
+#endif

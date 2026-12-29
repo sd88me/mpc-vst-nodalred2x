@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Make tests/data/legacy-0.1.0.chunk: what a project saved with the released 0.1.0 build stores (effGetChunk), from that build's own code.
 # Builds the release-day tree (engine + mpc-vst-plugins' wrapper) for x86 as a shared library, loads it like a host with your ROM, and saves
-# the chunk. The wrapper is mpc-vst-plugins as of the release build's day. Not committed: it carries a ROM sound's bytes. NODALRED2X_ROMS: a folder with the ROM (default ./data/roms). MPC_VST: mpc-vst-plugins.
+# the chunk. The wrapper is mpc-vst-plugins as of the release build's day. Not committed: it carries a ROM sound's bytes. NR2X_ROMS: a folder with the ROM (default ./data/roms). MPC_VST: mpc-vst-plugins.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
-ROMS="$(cd "${NODALRED2X_ROMS:-data/roms}" && pwd)"
+ROMS="$(cd "${NR2X_ROMS:-${NODALRED2X_ROMS:-data/roms}}" && pwd)"
 W=build/legacy; rm -rf "$W"; mkdir -p "$W/src" "$W/mv" "$W/plug/nodalred2x" tests/data
 git archive e6de19c | tar -x -C "$W/src"
 MVREV="$(git -C "$MV" rev-list -1 --before=2026-11-03T19:52+11:00 HEAD)"   # the wrapper of the released nodalred2x.so (built 2026-11-03 19:52)

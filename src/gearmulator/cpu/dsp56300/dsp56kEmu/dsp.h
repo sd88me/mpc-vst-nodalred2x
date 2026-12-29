@@ -36,6 +36,9 @@ namespace dsp56k
 	
 	template<typename Ta, typename Tb> void dspExecPeripherals(DSP* _dsp) noexcept;
 
+	// the interrupt function while an interrupt is queued
+	void dspExecInterrupts(DSP* _dsp) noexcept;
+
 	static constexpr bool g_useJIT = g_jitSupported;
 
 	class DSP final
@@ -254,8 +257,13 @@ namespace dsp56k
 		void	execDefaultPreventInterrupt		();
 
 		bool	readReg							( EReg _reg, TReg8& _res ) const;
+		bool	writeReg						( EReg _reg, const TReg8& _val );
+
 		bool	readReg							( EReg _reg, TReg48& _res ) const;
+		bool	writeReg						( EReg _reg, const TReg48& _val );
+
 		bool	readReg							( EReg _reg, TReg5& _res ) const;
+		bool	writeReg						( EReg _reg, const TReg5& _val );
 
 		bool	readReg							( EReg _reg, TReg24& _res ) const;
 		bool	writeReg						( EReg _reg, const TReg24& _val );
@@ -287,6 +295,9 @@ namespace dsp56k
 		void			injectExternalInterrupt			(const TWord _vba);
 		void			processExternalInterrupts		();
 
+		// Also asked from other threads. An interrupt moves from the external ring to the pending ones and from there
+		// to the processing mode, each time to the next before it leaves the previous. The mode is looked at again
+		// last: a thread that read it before the DSP took an interrupt finds both rings empty, but not the mode
 		bool			hasPendingInterrupts			() const
 		{
 			if(m_processingMode != Default)
@@ -298,12 +309,32 @@ namespace dsp56k
 			if(!m_pendingInterrupts.empty())
 				return true;
 
-			return false;
+			return m_processingMode != Default;
+		}
+
+		// the queue is bounded and injectExternalInterrupt blocks when it is full, which is fatal for a
+		// caller that is itself the one who would let the DSP drain it
+		bool			pendingExternalInterruptsFull	() const
+		{
+			return m_pendingExternalInterrupts.full();
 		}
 
 		bool			hasPendingExternalInterrupts	() const
 		{
 			return !m_pendingExternalInterrupts.empty();
+		}
+
+		// Edge triggered sources use it to latch one request until the core takes it
+		bool			hasPendingInterrupt				(const TWord _vba) const
+		{
+			return m_pendingInterrupts.anyOf([&](const TWord _v) { return _v == _vba; });
+		}
+
+		// Whether a request with a vector in [_first, _last] is pending, the vectors of one peripheral. Also asked from
+		// other threads, by a host that waits for its host commands, see hasPendingInterrupts for the order to ask in
+		bool			hasPendingInterrupt				(const TWord _first, const TWord _last) const
+		{
+			return m_pendingInterrupts.anyOf([&](const TWord _v) { return _v >= _first && _v <= _last; });
 		}
 
 		void			clearOpcodeCache				();
@@ -375,6 +406,8 @@ namespace dsp56k
 
 		std::string getSSindent() const;
 
+		void	queueInterrupt					(TWord _vba);
+
 		TWord	fetchOpWordB()
 		{
 			++m_currentOpLen;
@@ -399,6 +432,8 @@ namespace dsp56k
 		bool	exec_parallel					(const TInstructionFunc& _instMove, const TInstructionFunc& _instAlu, TWord _op);
 
 		bool	do_exec							( TWord _loopcount, TWord _addr );
+		bool	do_execForever					( TWord _addr );
+		bool	do_start						( const TWord* _loopcount, TWord _addr );
 		bool	do_end							();
 
 		bool	rep_exec						(TWord _loopCount);
@@ -708,7 +743,12 @@ namespace dsp56k
 		void scale( TReg56& _scale ) const
 		{
 			if( sr_test_noCache(SR_S1) )
-				_scale.var <<= 1;
+			{
+				// A value whose bits 55 and 54 differ is out of range after Scale Up. Shifting it left-aligned pushed bit 55
+				// out of the host word and the limit took the wrong sign, so it saturates with its own sign instead
+				const auto up = static_cast<int64_t>(static_cast<uint64_t>(_scale.var) << 1);
+				_scale.var = (up ^ _scale.var) < 0 ? (_scale.var >> 63) ^ 0x7fffffffffffffffll : up;
+			}
 			else if( sr_test_noCache(SR_S0) )
 				_scale.var >>= 1;
 		}
@@ -741,18 +781,18 @@ namespace dsp56k
 				return;
 			}
 
-			if( test < (-140737488355328ll << g_aluShift) )	// ff 800000 000000
+			// in range is ff 800000 000000 <= test < 00 800000 000000, one unsigned compare, which cannot overflow
+			constexpr int64_t lo = -(140737488355328ll << g_aluShift);
+			constexpr uint64_t range = static_cast<uint64_t>(-lo) << 1;
+			if( ASMJIT_LIKELY(static_cast<uint64_t>(test) - static_cast<uint64_t>(lo) < range) )
 			{
-				sr_set( CCR_L );
-				_dst = 0x800000;
-			}
-			else if( test > (140737471578112ll << g_aluShift) )	// 00 7fffff 000000
-			{
-				sr_set( CCR_L );
-				_dst = 0x7FFFFF;
+				_dst = static_cast<int>(_src.var >> (24 + g_aluShift)) & 0xffffff;
 			}
 			else
-				_dst = static_cast<int>(_src.var >> (24 + g_aluShift)) & 0xffffff;
+			{
+				sr_set( CCR_L );
+				_dst = test < 0 ? 0x800000 : 0x7FFFFF;
+			}
 			assert( (_dst & 0xff000000) == 0 );
 		}
 
@@ -1393,6 +1433,15 @@ namespace dsp56k
 
 		template <Instruction Inst, std::enable_if_t<!hasAnyField<Inst, Field_MMM, Field_RRR>() && hasFields<Inst, Field_qqqqqq, Field_S>()>* = nullptr> TWord readMem(TWord op) const;
 		template <Instruction Inst, std::enable_if_t<!hasAnyField<Inst, Field_MMM, Field_RRR>() && hasFields<Inst, Field_pppppp, Field_S>()>* = nullptr> TWord readMem(TWord op) const;
+
+		// MOVE(M), shared by the effective address and the absolute short address forms
+		template <Instruction Inst> void movem(TWord op);
+
+		// MOVEP between P memory and an I/O address, shared by the high (pp) and the low (qq) address forms
+		template <Instruction Inst> void movep_Pea(TWord op, EMemArea _periphArea, TWord _periphAddress);
+
+		// MPYI, MPYRI, MACI and MACRI: a register times the immediate extension word, accumulated and/or rounded
+		template <Instruction Inst> void alu_mpyImmediate(TWord op, bool _accumulate, bool _round);
 
 		// Memory Write
 		template <Instruction Inst, std::enable_if_t<has3Fields<Inst, Field_MMM, Field_RRR, Field_S>()>* = nullptr>

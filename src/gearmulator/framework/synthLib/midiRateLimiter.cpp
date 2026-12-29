@@ -39,14 +39,34 @@ namespace synthLib
 
 	void MidiRateLimiter::write(SMidiEvent&& _event)
 	{
+		if (!_event.sysex.empty() && m_sysexFilter && !m_sysexFilter(_event.sysex))
+			return;
 
 		if (isTransportBound(_event) && _event.transportGeneration < m_transportGeneration)
 			return;
 
-		if (!_event.sysex.empty())
+		if (!_event.sysex.empty() && !m_preserveEventOrder)
 			m_pendingSysex.emplace_back(std::move(_event));
 		else
 			m_pendingRealtime.emplace_back(std::move(_event));
+	}
+
+	size_t MidiRateLimiter::purgePendingSysex(const std::function<bool(const SMidiEvent&)>& _predicate)
+	{
+		size_t purged = 0;
+
+		// With the event order preserved, SysEx waits in the realtime queue.
+		for(auto* queue : {&m_pendingSysex, &m_pendingRealtime})
+		{
+			const auto end = std::remove_if(queue->begin(), queue->end(), [&](const SMidiEvent& _event)
+			{
+				return !_event.sysex.empty() && _predicate(_event);
+			});
+			purged += static_cast<size_t>(std::distance(end, queue->end()));
+			queue->erase(end, queue->end());
+		}
+
+		return purged;
 	}
 
 	void MidiRateLimiter::transportDiscontinuity(const uint32_t _generation)
@@ -54,12 +74,11 @@ namespace synthLib
 		m_transportGeneration = std::max(m_transportGeneration, _generation);
 		// Compact once and drop the tail in a single erase. Erasing from the middle of a deque as
 		// we go shifts elements every time, so purging k of n queued events was O(n*k).
-		m_pendingRealtime.erase(
-			std::remove_if(m_pendingRealtime.begin(), m_pendingRealtime.end(), [this](const SMidiEvent& _event)
+		for(auto* queue : {&m_pendingRealtime, &m_pendingSysex})
+			queue->erase(std::remove_if(queue->begin(), queue->end(), [this](const SMidiEvent& _event)
 			{
 				return isTransportBound(_event) && _event.transportGeneration < m_transportGeneration;
-			}),
-			m_pendingRealtime.end());
+			}), queue->end());
 
 		uint16_t channelsToSilence = m_activeChannels;
 		if (m_currentEvent && isTransportBound(*m_currentEvent) &&
@@ -93,8 +112,19 @@ namespace synthLib
 		{
 			if ((channelsToSilence & static_cast<uint16_t>(1u << channel)) == 0)
 				continue;
-			SMidiEvent allSoundOff(MidiEventSource::Internal,
-				static_cast<uint8_t>(M_CONTROLCHANGE | channel), MC_ALLSOUNDOFF, 0);
+			const auto status = static_cast<uint8_t>(M_CONTROLCHANGE | channel);
+			if (m_silence == Silence::HoldOffAllNotesOff)
+			{
+				// Pushed to the front in reverse, so the pedal comes up before the notes go.
+				SMidiEvent allNotesOff(MidiEventSource::Internal, status, MC_ALLNOTESOFF, 0);
+				allNotesOff.transportGeneration = m_transportGeneration;
+				m_pendingRealtime.push_front(std::move(allNotesOff));
+				SMidiEvent holdOff(MidiEventSource::Internal, status, MC_SUSTAINPEDAL, 0);
+				holdOff.transportGeneration = m_transportGeneration;
+				m_pendingRealtime.push_front(std::move(holdOff));
+				continue;
+			}
+			SMidiEvent allSoundOff(MidiEventSource::Internal, status, MC_ALLSOUNDOFF, 0);
 			allSoundOff.transportGeneration = m_transportGeneration;
 			m_pendingRealtime.push_front(std::move(allSoundOff));
 		}
@@ -102,6 +132,11 @@ namespace synthLib
 
 	void MidiRateLimiter::processSample()
 	{
+		if(m_remainingResetPause > 0.0f)
+		{
+			m_remainingResetPause = std::max(0.0f, m_remainingResetPause - m_samplerateInv);
+			return;
+		}
 		// This is elapsed wire-idle time, not a delay to be charged to the next
 		// SysEx. Age it even when no event is queued so an idle device does not
 		// unexpectedly stall the first message sent much later.
@@ -116,6 +151,8 @@ namespace synthLib
 			{
 				while (!m_pendingBytes.empty())
 					sendByte();
+				if(m_remainingResetPause > 0.0f)
+					return;
 			}
 			while (popNextEvent());
 
@@ -241,15 +278,31 @@ namespace synthLib
 			return;
 
 		const auto& event = *m_currentEvent;
+		const auto& sx = event.sysex;
+		const bool gmReset = sx.size() == 6 && sx[1] == 0x7e && sx[3] == 0x09;
+		const bool gsReset = sx.size() == 11 && sx[1] == 0x41 && sx[3] == 0x42 && sx[4] == 0x12 &&
+			sx[5] == 0x40 && sx[6] == 0 && sx[7] == 0x7f && sx[8] == 0;
+		if(gmReset || gsReset)
+			m_remainingResetPause = m_resetPause;
 		if (!m_currentObsolete && event.sysex.empty())
 		{
 			const auto command = event.a & 0xf0;
 			const auto channel = event.a & 0x0f;
+			const auto bit = static_cast<uint16_t>(1u << channel);
+			if (command == M_CONTROLCHANGE && event.b == MC_SUSTAINPEDAL)
+			{
+				if (event.c >= 64) m_heldChannels |= bit; else m_heldChannels &= static_cast<uint16_t>(~bit);
+			}
 			if ((command == M_NOTEON && event.c != 0) ||
 				(command == M_CONTROLCHANGE && event.b == MC_SUSTAINPEDAL && event.c >= 64))
-				m_activeChannels |= static_cast<uint16_t>(1u << channel);
+				m_activeChannels |= bit;
 			else if (command == M_CONTROLCHANGE && event.b == MC_ALLSOUNDOFF)
-				m_activeChannels &= static_cast<uint16_t>(~(1u << channel));
+				m_activeChannels &= static_cast<uint16_t>(~bit);
+			// All Notes Off leaves a pedalled note ringing on the boards that have no All
+			// Sound Off, so it only clears a channel whose pedal is up.
+			else if (command == M_CONTROLCHANGE && event.b == MC_ALLNOTESOFF &&
+				m_silence == Silence::HoldOffAllNotesOff && (m_heldChannels & bit) == 0)
+				m_activeChannels &= static_cast<uint16_t>(~bit);
 		}
 
 		m_currentEvent.reset();

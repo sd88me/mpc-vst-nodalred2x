@@ -140,8 +140,16 @@ namespace n2x
 
 		bool getKnobState(uint8_t& _result, KnobType _type) const;
 
+		// Arp Hold of slots A-D as bits 0-3, read from the firmware
+		uint8_t getArpHoldMask() const;
+		static synthLib::SysexBuffer createArpHoldSysex(uint8_t _mask);
+
 		static bool isSingleDump(const synthLib::SysexBuffer& _dump);
 		static bool isMultiDump(const synthLib::SysexBuffer& _dump);
+
+		// What the device sends for _request: the dump of the single it asks for, see synthLib::Device::expectReply().
+		// Empty if _request is no single request
+		static synthLib::ReplyMatcher createReplyMatcher(const synthLib::SysexBuffer& _request);
 
 		static std::string extractPatchName(const synthLib::SysexBuffer& _dump);
 		static bool isDumpWithPatchName(const synthLib::SysexBuffer& _dump);

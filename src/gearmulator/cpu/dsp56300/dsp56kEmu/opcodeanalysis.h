@@ -1037,6 +1037,8 @@ namespace dsp56k
 				const auto writePeriph = getFieldValue(_inst, Field_W, _op);
 				if (writePeriph)
 					readf(Field_dddddd);
+				else
+					writef(Field_dddddd);
 			}
 			break;
 		case Mpy_S1S2D:
@@ -1215,15 +1217,10 @@ namespace dsp56k
 		switch (_inst)
 		{
 		case Movem_ea:
-			{
-				const auto write = getFieldValue<Movem_ea, Field_W>(op);
-				return !write;
-			}
+		case Movem_aa:
 		case Movep_eapp:
-			{
-				const auto write = getFieldValue<Movep_eapp, Field_W>(op);
-				return !write;
-			}
+		case Movep_eaqq:
+			return !getFieldValue(_inst, Field_W, op);
 		default:
 			return false;
 		}

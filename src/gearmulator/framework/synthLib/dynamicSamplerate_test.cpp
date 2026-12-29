@@ -1,6 +1,7 @@
 #include "device.h"
 #include "plugin.h"
 #include "resamplerInOut.h"
+#include "baseLib/os.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,8 +35,6 @@ namespace
 		bool setState(const std::vector<uint8_t>&, synthLib::StateType) override { m_rate = 48000; return true; }
 		uint32_t getChannelCountIn() override { return 2; }
 		uint32_t getChannelCountOut() override { return 2; }
-		bool setDspClockPercent(uint32_t) override { return false; }
-		uint32_t getDspClockPercent() const override { return 100; }
 		uint64_t getDspClockHz() const override { return 8000000; }
 		uint32_t getInternalLatencyInputToOutput() const override { return 32; }
 	protected:
@@ -183,6 +182,8 @@ void operator delete[](void* _p) noexcept { std::free(_p); }
 
 int main()
 {
+	baseLib::disableErrorDialogs();
+
 	for(auto mode : {synthLib::Resampler::Mode::Legacy, synthLib::Resampler::Mode::MameHq,
 		synthLib::Resampler::Mode::MameLofi})
 		for(float host : {32000.0f, 44100.0f, 48000.0f, 96000.0f})
