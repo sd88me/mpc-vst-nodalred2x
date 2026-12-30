@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Removed Pad Favourites (recalling favourites from the pads). The PRESET menu and +FAV are unchanged.
+
 ## 0.3.0
 
 ### Compatibility

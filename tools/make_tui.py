@@ -467,14 +467,6 @@ def page_banks(fn):
         tile("bank_slot_%d" % (i + 1), 22, ty0 + pitch * i, 282, th)
     pg.section(326, 82, 1270, 620, "programs")
     pg.kids.append(label("500 84 202 26", "fav_text", 18, hexcol(A.TITLE), "left verticallyCentred", "Bold"))
-    ImageDraw.Draw(pg.art).text((860, 73), "PAD FAVOURITES", font=A.F(14), fill=A.TITLE, anchor="mt")
-    labels = ("OFF", "1-16", "17-32", "33-48", "49-64")
-    for i, caption in enumerate(labels):
-        x, w, h = 713 + i * 58, 55, 33
-        tag = f"pad_fav_bank_{i}"
-        on = save(A.key_button(w, h, caption, True, dark=True), tag + "_on.png")
-        off = save(A.key_button(w, h, caption, False, dark=True), tag + "_off.png")
-        button(pg.kids, "pad_fav_bank", f"{x} 89 {w} {h}", on, off, i, len(labels), tag)
     for c in range(3):
         for r in range(10):
             tile("patch_slot_%d" % (c * 10 + r + 1), 338 + c * 310, ty0 + pitch * r, 300, th)

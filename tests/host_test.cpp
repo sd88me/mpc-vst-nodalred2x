@@ -217,9 +217,9 @@ int main(int argc, char** argv)
     a->dispatcher(a, effGetEffectName, 0, 0, name, 0);
     CHECK(a->uniqueID == (VstInt32)0x4e6f6452, "uid NodR (%08x)", (unsigned)a->uniqueID);
     CHECK(!std::strcmp(name, NR2X_EXPECT_NAME), "name \"%s\"", name);
-    CHECK(a->numParams == kNumParams && a->numParams == 209 && idx("init_sound") == 207 && idx("pad_fav_bank") == 208,
-          "209 parameters, with INIT and Pad Favourites appended (%d)", a->numParams);
-    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 300, "version 300 (0.3.0)");
+    CHECK(a->numParams == kNumParams && a->numParams == 208 && idx("init_sound") == 207,
+          "208 parameters, with INIT appended (%d)", a->numParams);
+    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 301, "version 301 (0.3.1)");
     {
         int bad = 0, i = 0;
         FILE* f = std::fopen("params.lock", "r");

@@ -116,7 +116,6 @@ Then remove NodalRed2x from its tracks and add it again (or reopen the project),
 
 ## Tips
 
-- To recall the plugin's favourites with MPC pads, stop the transport, select **Chromatic** in **Pad Perform**, and set pad 1 to C0. On **BANKS**, choose a range under **PAD FAVOURITES**. Empty slots keep the current sound. Set the range to **Off** to play those notes again. The range resets to **Off** when you open a saved project.
 - Notes from the MPC play part A on MIDI channel 1.
 - A MIDI program change picks a sound from the current bank; bank select (CC 0) picks the bank.
 - **RELOAD** reverts the edits to the stored sound. **PANIC** stops stuck notes.
